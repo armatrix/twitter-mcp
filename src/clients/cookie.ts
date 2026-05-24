@@ -10,6 +10,7 @@
 
 import { Scraper } from "agent-twitter-client";
 import { Cookie } from "tough-cookie";
+import { normalizeTweetList, type NormalizedTweet } from "../lib/normalize-tweet.js";
 
 export interface CookieConfig {
   ct0: string;
@@ -44,6 +45,37 @@ export class CookieClient {
         "Cookie client: warning — session may be expired\n",
       );
     }
+  }
+
+  /**
+   * Fetch the For You (algorithmic) home timeline.
+   * Returns tweets normalized to the twitterapi.io shape (same as ReaderClient
+   * downstream tools) so the agent sees consistent fields across all tweet sources.
+   */
+  async fetchForYouFeed(params: {
+    count?: number;
+    seen_tweet_ids?: string[];
+  }): Promise<{ tweets: NormalizedTweet[] }> {
+    await this.ready;
+    const count = params.count ?? 20;
+    const seen = params.seen_tweet_ids ?? [];
+    const raw = await this.scraper.fetchHomeTimeline(count, seen);
+    return { tweets: normalizeTweetList(raw) };
+  }
+
+  /**
+   * Fetch the Following (reverse-chronological) timeline. Normalized to
+   * twitterapi.io shape — see fetchForYouFeed.
+   */
+  async fetchFollowingFeed(params: {
+    count?: number;
+    seen_tweet_ids?: string[];
+  }): Promise<{ tweets: NormalizedTweet[] }> {
+    await this.ready;
+    const count = params.count ?? 20;
+    const seen = params.seen_tweet_ids ?? [];
+    const raw = await this.scraper.fetchFollowingTimeline(count, seen);
+    return { tweets: normalizeTweetList(raw) };
   }
 
   async sendTweet(params: {

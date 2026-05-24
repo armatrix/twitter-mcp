@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { ReaderClient } from "../clients/reader.js";
+import type { CookieClient } from "../clients/cookie.js";
 
 const LOCATION_TO_WOEID: Record<string, string> = {
   "": "1",
@@ -20,7 +21,11 @@ const LOCATION_TO_WOEID: Record<string, string> = {
   HK: "23424937",
 };
 
-export function registerDiscoveryTools(server: McpServer, reader: ReaderClient) {
+export function registerDiscoveryTools(
+  server: McpServer,
+  reader: ReaderClient,
+  cookie: CookieClient | null,
+) {
   server.tool(
     "get_trends",
     "Get trending topics on Twitter for a location",
@@ -45,4 +50,52 @@ export function registerDiscoveryTools(server: McpServer, reader: ReaderClient) 
       }
     }
   );
+
+  if (cookie) {
+    server.tool(
+      "get_for_you_feed",
+      "Get the authenticated user's For You (algorithmic) home timeline. Requires cookie client.",
+      {
+        count: z.number().int().positive().max(100).optional().describe("Tweets to fetch (default 20, max 100)"),
+        seen_tweet_ids: z
+          .array(z.string())
+          .optional()
+          .describe("Tweet IDs already seen (passed to the algorithm to avoid duplicates)"),
+      },
+      async ({ count, seen_tweet_ids }) => {
+        try {
+          const result = await cookie.fetchForYouFeed({ count, seen_tweet_ids });
+          return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }] };
+        } catch (err) {
+          return {
+            content: [{ type: "text" as const, text: `Error: ${(err as Error).message}` }],
+            isError: true,
+          };
+        }
+      },
+    );
+
+    server.tool(
+      "get_following_feed",
+      "Get the authenticated user's Following (reverse-chronological) timeline. Requires cookie client.",
+      {
+        count: z.number().int().positive().max(100).optional().describe("Tweets to fetch (default 20, max 100)"),
+        seen_tweet_ids: z
+          .array(z.string())
+          .optional()
+          .describe("Tweet IDs already seen (passed to dedupe)"),
+      },
+      async ({ count, seen_tweet_ids }) => {
+        try {
+          const result = await cookie.fetchFollowingFeed({ count, seen_tweet_ids });
+          return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }] };
+        } catch (err) {
+          return {
+            content: [{ type: "text" as const, text: `Error: ${(err as Error).message}` }],
+            isError: true,
+          };
+        }
+      },
+    );
+  }
 }

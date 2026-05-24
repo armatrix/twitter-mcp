@@ -46,7 +46,7 @@ async function main() {
   registerSearchTools(server, reader, config.defaults);
   registerTweetTools(server, reader);
   registerUserTools(server, reader, config.defaults);
-  registerDiscoveryTools(server, reader);
+  registerDiscoveryTools(server, reader, cookie);
   registerWriteTools(server, writer, cookie);
 
   const transport = new StdioServerTransport();
