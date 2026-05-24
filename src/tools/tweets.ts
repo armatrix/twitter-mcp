@@ -27,7 +27,8 @@ export function registerTweetTools(server: McpServer, reader: ReaderClient) {
 
   server.tool(
     "get_article",
-    "Get a Twitter article (long-form tweet) by tweet ID",
+    "Get a Twitter article (long-form tweet) by tweet ID. Returns raw JSON. " +
+      "For PKM archiving, prefer get_article_markdown.",
     {
       tweet_id: z.string().describe("Tweet ID of the article"),
     },
@@ -42,6 +43,26 @@ export function registerTweetTools(server: McpServer, reader: ReaderClient) {
         };
       }
     }
+  );
+
+  server.tool(
+    "get_article_markdown",
+    "Get a Twitter (X) long-form article by tweet ID, rendered as Markdown " +
+      "(title + author + date + body). Suitable for direct PKM archiving.",
+    {
+      tweet_id: z.string().describe("Tweet ID of the article (NOT the article ID)"),
+    },
+    async ({ tweet_id }) => {
+      try {
+        const md = await reader.getArticleMarkdown(tweet_id);
+        return { content: [{ type: "text" as const, text: md }] };
+      } catch (err) {
+        return {
+          content: [{ type: "text" as const, text: `Error: ${(err as Error).message}` }],
+          isError: true,
+        };
+      }
+    },
   );
 
   server.tool(

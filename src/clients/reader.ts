@@ -1,4 +1,5 @@
 import type { ReaderConfig } from "../config.js";
+import { articleToMarkdown, type ArticleApiResponse } from "../lib/article-to-md.js";
 
 const BASE_URL = "https://api.twitterapi.io";
 
@@ -80,6 +81,17 @@ export class ReaderClient {
 
   async getArticle(tweetId: string): Promise<unknown> {
     return this.get("/twitter/article", { tweet_id: tweetId });
+  }
+
+  /**
+   * Fetch an X long-form article and render it as Markdown.
+   * Returns a string suitable for direct archiving to PKM (no JSON noise).
+   */
+  async getArticleMarkdown(tweetId: string): Promise<string> {
+    const resp = await this.get<ArticleApiResponse>("/twitter/article", {
+      tweet_id: tweetId,
+    });
+    return articleToMarkdown(resp, { tweetId });
   }
 
   async getUserInfo(userName: string): Promise<unknown> {
