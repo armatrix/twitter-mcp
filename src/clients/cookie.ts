@@ -9,7 +9,6 @@
  */
 
 import { Scraper } from "agent-twitter-client";
-import { Cookie } from "tough-cookie";
 
 export interface CookieConfig {
   ct0: string;
@@ -41,7 +40,7 @@ export class CookieClient {
       process.stderr.write("Cookie client: session active (via Scraper)\n");
     } else {
       process.stderr.write(
-        "Cookie client: warning — session may be expired\n",
+        "Cookie client: warning - session may be expired\n",
       );
     }
   }
