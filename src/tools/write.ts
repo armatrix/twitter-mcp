@@ -58,44 +58,44 @@ export function registerWriteTools(
           }
         }
 
-        // Routing: external replies go through cookie client (OAuth Free tier blocks them).
-        // Original tweets / self-replies / quote-tweets go through OAuth.
+        // Routing: try OAuth (official API v2) first for everything, including external
+        // replies — on a Basic+/pay-as-you-go tier POST /2/tweets can reply to any tweet.
+        // Only fall back to the cookie/Scraper path if OAuth returns 403 (e.g. Free-tier
+        // external-reply block). The cookie path uses a legacy CreateTweet shape that X now
+        // flags as automated (226), so it is strictly last resort, not the default.
         const isExternalReply = !!reply_to_tweet_id && !quote_tweet_id;
 
-        if (isExternalReply && cookie) {
-          // Cookie client for replies (bypasses OAuth Free tier 403)
-          process.stderr.write(
-            `Reply detected → using cookie client (twitter.com + mobile UA)\n`,
-          );
-          const result = await cookie.sendTweet({
+        try {
+          const result = await writer.postTweet({
             text,
             reply_to_tweet_id,
+            quote_tweet_id,
+            media_ids,
           });
           return {
             content: [
               {
                 type: "text" as const,
-                text: JSON.stringify(result, null, 2),
+                text: JSON.stringify({ ...result as object, method: "oauth" }, null, 2),
               },
             ],
           };
+        } catch (err) {
+          const msg = (err as Error).message;
+          const isForbidden = msg.includes(" 403");
+          if (isExternalReply && cookie && isForbidden) {
+            process.stderr.write(
+              `OAuth reply returned 403 → falling back to cookie client\n`,
+            );
+            const result = await cookie.sendTweet({ text, reply_to_tweet_id });
+            return {
+              content: [
+                { type: "text" as const, text: JSON.stringify(result, null, 2) },
+              ],
+            };
+          }
+          throw err;
         }
-
-        // OAuth for original tweets, quote-tweets, and self-replies without cookie
-        const result = await writer.postTweet({
-          text,
-          reply_to_tweet_id,
-          quote_tweet_id,
-          media_ids,
-        });
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: JSON.stringify({ ...result as object, method: "oauth" }, null, 2),
-            },
-          ],
-        };
       } catch (err) {
         return {
           content: [{ type: "text" as const, text: `Error: ${(err as Error).message}` }],

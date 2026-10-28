@@ -1,55 +1,65 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import type { ReaderClient } from "../clients/reader.js";
 import type { CookieClient } from "../clients/cookie.js";
-
-const LOCATION_TO_WOEID: Record<string, string> = {
-  "": "1",
-  Worldwide: "1",
-  US: "23424977",
-  JP: "23424856",
-  GB: "23424975",
-  CA: "23424775",
-  AU: "23424748",
-  DE: "23424829",
-  FR: "23424819",
-  BR: "23424768",
-  IN: "23424848",
-  MX: "23424900",
-  SG: "23424948",
-  KR: "23424868",
-  HK: "23424937",
-};
+import type { CountsClient } from "../clients/counts.js";
 
 export function registerDiscoveryTools(
   server: McpServer,
-  reader: ReaderClient,
   cookie: CookieClient | null,
+  counts: CountsClient | null = null,
 ) {
-  server.tool(
-    "get_trends",
-    "Get trending topics on Twitter for a location",
-    {
-      location: z
-        .enum(["", "Worldwide", "US", "JP", "GB", "CA", "AU", "DE", "FR", "BR", "IN", "MX", "SG", "KR", "HK"])
-        .optional()
-        .describe(
-          "Location code (empty or 'Worldwide' for global trends). Supported: US, JP, GB, CA, AU, DE, FR, BR, IN, MX, SG, KR, HK"
-        ),
-    },
-    async ({ location }) => {
-      try {
-        const woeid = LOCATION_TO_WOEID[location ?? ""] ?? "1";
-        const result = await reader.getTrends(woeid);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }] };
-      } catch (err) {
-        return {
-          content: [{ type: "text" as const, text: `Error: ${(err as Error).message}` }],
-          isError: true,
-        };
+  if (counts) {
+    server.tool(
+      "get_tweet_counts",
+      "Post volume over time for a query — the cheap way to do trends and ranking. " +
+        "Billed PER REQUEST ($0.005 recent / $0.010 full-archive) and does not consume " +
+        "the post-read cap, so one call covers any match volume. Returns counts only " +
+        "(no text, no authors): use it to find which query and which window matter, " +
+        "then pull the posts for just that window with the `xdata search` CLI.",
+      {
+        query: z.string().describe("Search query (same operator syntax as search_tweets)"),
+        granularity: z.enum(["minute", "hour", "day"]).optional().describe("Bucket size (default day)"),
+        archive: z
+          .enum(["recent", "all"])
+          .optional()
+          .describe("recent = last 7 days (default, $0.005); all = full archive ($0.010)"),
+        start_time: z.string().optional().describe("RFC3339 UTC, e.g. 2026-09-01T00:00:00Z (archive=all only for older ranges)"),
+        end_time: z.string().optional().describe("RFC3339 UTC"),
+        next_token: z.string().optional().describe("Pagination token from a previous response"),
+      },
+      async (args) => {
+        try {
+          const result = await counts.getCounts(args);
+          return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }] };
+        } catch (err) {
+          return {
+            content: [{ type: "text" as const, text: `Error: ${(err as Error).message}` }],
+            isError: true,
+          };
+        }
       }
-    }
-  );
+    );
+
+    server.tool(
+      "get_api_usage",
+      "Project-level X API post-read consumption against the monthly cap, with an " +
+        "estimated USD spend. Counts/trends requests are not included — the cap only " +
+        "tracks post reads.",
+      {},
+      async () => {
+        try {
+          const result = await counts.getUsage();
+          return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }] };
+        } catch (err) {
+          return {
+            content: [{ type: "text" as const, text: `Error: ${(err as Error).message}` }],
+            isError: true,
+          };
+        }
+      }
+    );
+  }
+
 
   if (cookie) {
     server.tool(

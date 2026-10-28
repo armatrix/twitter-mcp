@@ -1,136 +1,199 @@
-import type { ReaderConfig } from "../config.js";
-import { articleToMarkdown, type ArticleApiResponse } from "../lib/article-to-md.js";
+import type { Config } from "../config.js";
+import { TwitterApiIoReader } from "./reader-twitterapi.js";
+import { OfficialReader } from "./reader-official.js";
+import type { TimeWindow } from "../cache/read-port.js";
 
-const BASE_URL = "https://api.twitterapi.io";
+/**
+ * Read port with two adapters behind it.
+ *
+ * Primary  = twitterapi.io  ($0.00015/post, capability superset, full archive)
+ * Fallback = official X API v2 ($0.005/post, ~33x more expensive)
+ *
+ * Why a fallback exists at all: on 26-07-20 twitterapi.io ran out of credits,
+ * the key was cleared, and because there was exactly one read adapter the
+ * conclusion drawn was "reads are dead" — which then poisoned downstream work
+ * for weeks (a 26-09-09 report concluded a topic had no discussion when in
+ * fact the channel was simply misconfigured). One provider going dark must
+ * degrade cost, not capability.
+ *
+ * Every fallback is **labelled** in the response (`fallback` field). A silent
+ * switch would be worse than the outage: the caller would keep believing it is
+ * paying $0.00015/post while actually paying $0.005.
+ */
+
+/**
+ * Failures worth retrying on the other provider.
+ *
+ * Two kinds: transport status codes, and `[provider-error]` — an HTTP 200 whose
+ * body says `status: "error"`. The second kind matters more, because it is the
+ * one that would otherwise surface as an empty-but-successful result.
+ *
+ * Deliberately NOT included: 400/404. Those mean the request itself is wrong,
+ * so the other provider would fail identically and the retry would just cost money.
+ */
+function isProviderOutage(err: unknown): boolean {
+  const m = (err as Error)?.message ?? "";
+  // 401 bad/rotated key · 402 out of credits · 429 throttle · 5xx down
+  return /\b(401|402|429|5\d\d)\b/.test(m) || m.includes("[provider-error]");
+}
+
+type Outcome = { value: unknown; fallback?: { from: string; to: string; reason: string } };
 
 export class ReaderClient {
-  private apiKey: string;
+  private primary: TwitterApiIoReader | null;
+  private official: OfficialReader;
 
-  constructor(config: ReaderConfig) {
-    this.apiKey = config.api_key;
-  }
-
-  private async get<T>(path: string, params: Record<string, string | number | undefined>): Promise<T> {
-    const url = new URL(`${BASE_URL}${path}`);
-    for (const [key, value] of Object.entries(params)) {
-      if (value !== undefined && value !== null && value !== "") {
-        url.searchParams.set(key, String(value));
-      }
-    }
-
-    const res = await fetch(url.toString(), {
-      headers: {
-        "X-API-Key": this.apiKey,
-        "Content-Type": "application/json",
-      },
-    });
-
-    if (!res.ok) {
-      const body = await res.text();
-      throw new Error(`twitterapi.io ${path} failed: ${res.status} ${body}`);
-    }
-
-    return res.json() as Promise<T>;
-  }
-
-  async searchTweets(
-    query: string,
-    queryType = "Latest",
-    filters?: {
-      min_likes?: number;
-      min_followers?: number;
-      max_results?: number;
-      exclude_replies?: boolean;
-    }
-  ): Promise<unknown> {
-    const raw = await this.get<{
-      tweets?: Array<{
-        likeCount?: number;
-        isReply?: boolean;
-        author?: { followers?: number };
-        [key: string]: unknown;
-      }>;
-      [key: string]: unknown;
-    }>("/twitter/tweet/advanced_search", { query, queryType });
-
-    if (!filters || !raw.tweets) return raw;
-
-    let tweets = raw.tweets;
-
-    if (filters.exclude_replies) {
-      tweets = tweets.filter((t) => !t.isReply);
-    }
-    if (filters.min_likes !== undefined) {
-      tweets = tweets.filter((t) => (t.likeCount ?? 0) >= filters.min_likes!);
-    }
-    if (filters.min_followers !== undefined) {
-      tweets = tweets.filter(
-        (t) => (t.author?.followers ?? 0) >= filters.min_followers!
-      );
-    }
-    if (filters.max_results !== undefined) {
-      tweets = tweets.slice(0, filters.max_results);
-    }
-
-    return { ...raw, tweets };
-  }
-
-  async getTweets(tweetIds: string[]): Promise<unknown> {
-    return this.get("/twitter/tweets", { tweet_ids: tweetIds.join(",") });
-  }
-
-  async getArticle(tweetId: string): Promise<unknown> {
-    return this.get("/twitter/article", { tweet_id: tweetId });
+  constructor(config: Config) {
+    this.primary = config.reader?.api_key ? new TwitterApiIoReader(config.reader) : null;
+    this.official = new OfficialReader(config.writer);
   }
 
   /**
-   * Fetch an X long-form article and render it as Markdown.
-   * Returns a string suitable for direct archiving to PKM (no JSON noise).
+   * Run `pick(primary)`; on a provider outage run `pick(official)` and tag the
+   * result. `officialSupports=false` means the official API has no equivalent
+   * endpoint, so the primary error is the real answer and must propagate.
    */
-  async getArticleMarkdown(tweetId: string): Promise<string> {
-    const resp = await this.get<ArticleApiResponse>("/twitter/article", {
-      tweet_id: tweetId,
+  private async route<T>(
+    op: string,
+    onPrimary: (c: TwitterApiIoReader) => Promise<T>,
+    onOfficial: ((c: OfficialReader) => Promise<T>) | null
+  ): Promise<T> {
+    if (this.primary) {
+      try {
+        return await onPrimary(this.primary);
+      } catch (err) {
+        if (!onOfficial || !isProviderOutage(err)) throw err;
+        const reason = (err as Error).message.slice(0, 200);
+        const out = await onOfficial(this.official);
+        return tag(out, {
+          from: "twitterapi.io",
+          to: "x-api-v2 (OAuth 1.0a)",
+          reason: `${op}: ${reason}`,
+        });
+      }
+    }
+    if (!onOfficial) {
+      throw new Error(
+        `${op} is only available via twitterapi.io, and reader.api_key is not configured in config.json.`
+      );
+    }
+    const out = await onOfficial(this.official);
+    return tag(out, {
+      from: "twitterapi.io",
+      to: "x-api-v2 (OAuth 1.0a)",
+      reason: `${op}: no reader.api_key configured`,
     });
-    return articleToMarkdown(resp, { tweetId });
   }
 
-  async getUserInfo(userName: string): Promise<unknown> {
-    return this.get("/twitter/user/info", { userName });
+  searchTweets(
+    query: string,
+    queryType = "Latest",
+    filters?: { min_likes?: number; min_followers?: number; max_results?: number; exclude_replies?: boolean }
+  ) {
+    return this.route(
+      "searchTweets",
+      (c) => c.searchTweets(query, queryType, filters),
+      (c) => c.searchTweets(query, queryType, filters)
+    );
   }
 
-  async getUserTimeline(userName: string, count: number): Promise<unknown> {
-    return this.get("/twitter/user/last_tweets", { userName, count });
+  searchTweetsFullArchive(query: string, maxResults = 20) {
+    return this.route(
+      "searchTweetsFullArchive",
+      (c) => c.searchTweetsFullArchive(query, maxResults),
+      (c) => c.searchTweetsFullArchive(query, maxResults)
+    );
   }
 
-  async getUserFollowers(userName: string, pageSize: number): Promise<unknown> {
-    return this.get("/twitter/user/followers", { userName, pageSize });
+  getTweets(tweetIds: string[]) {
+    return this.route("getTweets", (c) => c.getTweets(tweetIds), (c) => c.getTweets(tweetIds));
   }
 
-  async getUserFollowing(userName: string, count: number): Promise<unknown> {
-    return this.get("/twitter/user/following", { userName, count });
+  getUserInfo(userName: string) {
+    return this.route("getUserInfo", (c) => c.getUserInfo(userName), (c) => c.getUserInfo(userName));
   }
 
-  async getUserMentions(userName: string, cursor?: string): Promise<unknown> {
-    return this.get("/twitter/user/mentions", { userName, cursor });
+  getUserTimeline(userName: string, count: number) {
+    return this.route(
+      "getUserTimeline",
+      (c) => c.getUserTimeline(userName, count),
+      (c) => c.getUserTimeline(userName, count)
+    );
   }
 
-  async getTweetReplies(tweetId: string, cursor?: string): Promise<unknown> {
-    return this.get("/twitter/tweet/replies/v2", { tweetId, cursor });
+  getUserFollowers(userName: string, pageSize: number) {
+    return this.route(
+      "getUserFollowers",
+      (c) => c.getUserFollowers(userName, pageSize),
+      (c) => c.getUserFollowers(userName, pageSize)
+    );
   }
 
-  async getTweetQuotes(tweetId: string, cursor?: string): Promise<unknown> {
-    return this.get("/twitter/tweet/quotes", { tweetId, cursor });
+  getUserFollowing(userName: string, count: number) {
+    return this.route(
+      "getUserFollowing",
+      (c) => c.getUserFollowing(userName, count),
+      (c) => c.getUserFollowing(userName, count)
+    );
   }
 
-  async getTweetThread(tweetId: string, cursor?: string): Promise<unknown> {
-    return this.get("/twitter/tweet/thread_context", { tweetId, cursor });
+  getUserMentions(userName: string, cursor?: string, window?: TimeWindow) {
+    return this.route(
+      "getUserMentions",
+      (c) => c.getUserMentions(userName, cursor, window),
+      (c) => c.getUserMentions(userName, cursor, window)
+    );
   }
 
-  async getTrends(woeid: string): Promise<unknown> {
-    return this.get("/twitter/trends", { woeid });
+  getTweetReplies(tweetId: string, cursor?: string) {
+    return this.route(
+      "getTweetReplies",
+      (c) => c.getTweetReplies(tweetId, cursor),
+      (c) => c.getTweetReplies(tweetId, cursor)
+    );
   }
 
-  async searchUsers(query: string, cursor?: string): Promise<unknown> {
-    return this.get("/twitter/user/search", { query, cursor });
+  getTweetQuotes(tweetId: string, cursor?: string, window?: TimeWindow) {
+    return this.route(
+      "getTweetQuotes",
+      (c) => c.getTweetQuotes(tweetId, cursor, window),
+      (c) => c.getTweetQuotes(tweetId, cursor, window)
+    );
   }
+
+  getTweetThread(tweetId: string, cursor?: string) {
+    return this.route(
+      "getTweetThread",
+      (c) => c.getTweetThread(tweetId, cursor),
+      (c) => c.getTweetThread(tweetId, cursor)
+    );
+  }
+
+  getTrends(woeid: string) {
+    return this.route("getTrends", (c) => c.getTrends(woeid), (c) => c.getTrends(woeid));
+  }
+
+  // --- primary-only: X API v2 has no equivalent endpoint, so no fallback ---
+
+  /** v2 has no user-search endpoint. */
+  searchUsers(query: string, cursor?: string) {
+    return this.route("searchUsers", (c) => c.searchUsers(query, cursor), null);
+  }
+
+  /** v2 cannot read long-form article bodies. */
+  getArticle(tweetId: string) {
+    return this.route("getArticle", (c) => c.getArticle(tweetId), null);
+  }
+
+  getArticleMarkdown(tweetId: string) {
+    return this.route("getArticleMarkdown", (c) => c.getArticleMarkdown(tweetId), null);
+  }
+}
+
+/** Attach provenance without changing the payload's shape for existing callers. */
+function tag<T>(value: T, fallback: { from: string; to: string; reason: string }): T {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return { ...(value as object), fallback } as T;
+  }
+  return value;
 }

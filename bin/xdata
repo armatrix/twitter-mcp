@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Repo-local launcher. Resolves symlinks first: when this is reached through
+# ~/.local/bin/xdata, ${BASH_SOURCE[0]} is the symlink itself, so a plain
+# dirname would look for src/cli.ts next to the symlink instead of in the repo.
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  TARGET="$(readlink "$SOURCE")"
+  case "$TARGET" in
+    /*) SOURCE="$TARGET" ;;
+    *)  SOURCE="$(cd "$(dirname "$SOURCE")" && pwd)/$TARGET" ;;
+  esac
+done
+ROOT="$(cd "$(dirname "$SOURCE")/.." && pwd)"
+exec bun "$ROOT/src/cli.ts" "$@"

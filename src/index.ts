@@ -1,12 +1,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { loadConfig } from "./config.js";
-import { ReaderClient } from "./clients/reader.js";
+import { CountsClient } from "./clients/counts.js";
 import { WriterClient } from "./clients/writer.js";
 import { CookieClient } from "./clients/cookie.js";
-import { registerSearchTools } from "./tools/search.js";
-import { registerTweetTools } from "./tools/tweets.js";
-import { registerUserTools } from "./tools/users.js";
 import { registerDiscoveryTools } from "./tools/discovery.js";
 import { registerWriteTools } from "./tools/write.js";
 
@@ -30,23 +27,30 @@ async function main() {
     process.exit(1);
   }
 
-  const reader = new ReaderClient(config.reader);
+  // This server deliberately exposes no content-read tools. Both providers bill
+  // per returned record and an MCP result lands in the model's context in full —
+  // one 20-post search is tens of thousands of tokens. Reads therefore go through
+  // the `xdata` CLI, where output can be trimmed, piped, or written straight to
+  // disk. What stays here is what MCP is actually better at: writes (confirm in
+  // the conversation, act immediately) and counts/usage, whose payloads are tiny.
+  const counts = config.official?.bearer ? new CountsClient(config.official) : null;
   const writer = new WriterClient(config.writer);
   const cookie = config.cookie ? new CookieClient(config.cookie) : null;
 
   if (cookie) {
     process.stderr.write("Cookie client enabled (reply fallback active)\n");
   }
+  process.stderr.write("Content reads are not exposed here — use the `xdata` CLI\n");
+  if (!counts) {
+    process.stderr.write("No official.bearer — counts/usage tools disabled\n");
+  }
 
   const server = new McpServer({
     name: "twitter-mcp",
-    version: "1.1.0",
+    version: "2.0.0",
   });
 
-  registerSearchTools(server, reader, config.defaults);
-  registerTweetTools(server, reader);
-  registerUserTools(server, reader, config.defaults);
-  registerDiscoveryTools(server, reader, cookie);
+  registerDiscoveryTools(server, cookie, counts);
   registerWriteTools(server, writer, cookie);
 
   const transport = new StdioServerTransport();

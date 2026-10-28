@@ -12,6 +12,8 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.27.1",
     "agent-twitter-client": "^0.0.18",
-    "oauth-1.0a": "^2.2.6"
+    "linkedom": "^0.18.9",
+    "oauth-1.0a": "^2.2.6",
+    "x-client-transaction-id": "0.3.2"
   }
 }
