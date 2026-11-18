@@ -112,6 +112,56 @@ function sourceOf(result: unknown): string {
   return typeof s === "string" ? s : "unknown";
 }
 
+/** Store a batch of tweets plus their authors and nested (already-paid) tweets. */
+function absorbTweets(
+  store: CacheStore,
+  tweets: unknown[],
+  source: string,
+): { stored: number; stored_new: number; skipped: number } {
+  const flat = flattenTweets(tweets);
+  const ids = flat.map(idOf).filter((id): id is string => id !== null);
+  const before = store.existingIds(ids);
+  const up = store.upsertTweets(flat, source);
+  const users = store.upsertUsers(collectAuthors(flat), source);
+  return {
+    stored: up.written,
+    stored_new: ids.filter((id) => !before.has(id)).length,
+    skipped: up.skipped + users.skipped,
+  };
+}
+
+/**
+ * Write-through for feeds that do not come through a `ReadPort` — the cookie
+ * session's account-private reads (bookmarks). Same filing as `CachedReader`'s
+ * result-set reads: every tweet, nested tweet and complete author lands in the
+ * store, the call is logged, and the response gains a `cache` block. The result
+ * set itself is not served from cache: it is account state that changes.
+ */
+export function recordFeed(
+  store: CacheStore,
+  op: string,
+  params: unknown,
+  result: { tweets: unknown[]; source: string },
+  freshWithinTweets = DEFAULT_FRESH_TWEETS,
+): Record<string, unknown> & { cache: CacheInfo } {
+  const channel = channelOf(result);
+  const credits = tweetCredits(channel, result.tweets.length);
+  const written = absorbTweets(store, result.tweets, result.source);
+  store.logFetch({ op, params, records: result.tweets.length, credits, channel, kind: "api" });
+
+  const cache: CacheInfo = {
+    hits: 0,
+    misses: result.tweets.length,
+    saved_usd: 0,
+    spent_usd: creditsToUsd(credits),
+    fresh_within: freshWithinTweets,
+    stored: written.stored,
+    stored_new: written.stored_new,
+  };
+  if (written.skipped > 0) cache.skipped = written.skipped;
+  return { ...result, cache };
+}
+
 export class CachedReader implements ReadPort {
   private inner: ReadPort;
   private store: CacheStore;
@@ -383,18 +433,8 @@ export class CachedReader implements ReadPort {
     return this.opts.refetchChannel === "x-api-v2" ? CREDITS.officialProfile : CREDITS.profile;
   }
 
-  /** Store a batch of tweets plus their authors and nested (already-paid) tweets. */
   private absorb(tweets: unknown[], source: string): { stored: number; stored_new: number; skipped: number } {
-    const flat = flattenTweets(tweets);
-    const ids = flat.map(idOf).filter((id): id is string => id !== null);
-    const before = this.store.existingIds(ids);
-    const up = this.store.upsertTweets(flat, source);
-    const users = this.store.upsertUsers(collectAuthors(flat), source);
-    return {
-      stored: up.written,
-      stored_new: ids.filter((id) => !before.has(id)).length,
-      skipped: up.skipped + users.skipped,
-    };
+    return absorbTweets(this.store, tweets, source);
   }
 
   private absorbFeed(op: string, params: unknown, result: unknown, billedFloor = 0): unknown {

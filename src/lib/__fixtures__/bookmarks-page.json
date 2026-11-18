@@ -1,0 +1,161 @@
+{
+  "_comment": "Synthetic Bookmarks GraphQL page (shape of x.com web, 26-11-18). All ids, handles and text are made up.",
+  "data": {
+    "bookmark_timeline_v2": {
+      "timeline": {
+        "instructions": [
+          {
+            "type": "TimelineAddEntries",
+            "entries": [
+              {
+                "entryId": "tweet-1000000000000000001",
+                "sortIndex": "3",
+                "content": {
+                  "entryType": "TimelineTimelineItem",
+                  "__typename": "TimelineTimelineItem",
+                  "itemContent": {
+                    "itemType": "TimelineTweet",
+                    "tweet_results": {
+                      "result": {
+                        "__typename": "Tweet",
+                        "rest_id": "1000000000000000001",
+                        "core": {
+                          "user_results": {
+                            "result": {
+                              "__typename": "User",
+                              "rest_id": "900000000000000001",
+                              "is_blue_verified": true,
+                              "core": { "created_at": "Mon Jan 01 00:00:00 +0000 2018", "name": "Alice Example", "screen_name": "alice_ex" },
+                              "avatar": { "image_url": "https://pbs.twimg.com/profile_images/1/alice_normal.jpg" },
+                              "location": { "location": "Somewhere" },
+                              "profile_bio": { "description": "builder" },
+                              "relationship_counts": { "followers": 12345, "following": 67 },
+                              "verification": { "verified": false }
+                            }
+                          }
+                        },
+                        "views": { "count": "4567", "state": "EnabledWithCount" },
+                        "source": "<a href=\"https://mobile.twitter.com\" rel=\"nofollow\">Twitter Web App</a>",
+                        "legacy": {
+                          "bookmark_count": 9,
+                          "bookmarked": true,
+                          "conversation_id_str": "1000000000000000001",
+                          "created_at": "Tue Nov 17 08:00:00 +0000 2026",
+                          "favorite_count": 120,
+                          "full_text": "First bookmarked post, quoting another one",
+                          "lang": "en",
+                          "quote_count": 2,
+                          "reply_count": 5,
+                          "retweet_count": 7,
+                          "user_id_str": "900000000000000001",
+                          "is_quote_status": true
+                        },
+                        "quoted_status_result": {
+                          "result": {
+                            "__typename": "Tweet",
+                            "rest_id": "1000000000000000099",
+                            "core": {
+                              "user_results": {
+                                "result": {
+                                  "__typename": "User",
+                                  "rest_id": "900000000000000099",
+                                  "core": { "name": "Quoted Person", "screen_name": "quoted_p" },
+                                  "relationship_counts": { "followers": 10, "following": 1 }
+                                }
+                              }
+                            },
+                            "legacy": {
+                              "conversation_id_str": "1000000000000000099",
+                              "created_at": "Mon Nov 16 08:00:00 +0000 2026",
+                              "favorite_count": 3,
+                              "full_text": "The quoted post",
+                              "lang": "en"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "entryId": "tweet-1000000000000000002",
+                "sortIndex": "2",
+                "content": {
+                  "entryType": "TimelineTimelineItem",
+                  "__typename": "TimelineTimelineItem",
+                  "itemContent": {
+                    "itemType": "TimelineTweet",
+                    "tweet_results": {
+                      "result": {
+                        "__typename": "TweetWithVisibilityResults",
+                        "tweet": {
+                          "rest_id": "1000000000000000002",
+                          "core": {
+                            "user_results": {
+                              "result": {
+                                "__typename": "User",
+                                "rest_id": "900000000000000002",
+                                "is_blue_verified": false,
+                                "legacy": {
+                                  "screen_name": "bob_legacy",
+                                  "name": "Bob Legacy",
+                                  "followers_count": 500,
+                                  "friends_count": 50,
+                                  "description": "old-shape user",
+                                  "location": "Elsewhere",
+                                  "profile_image_url_https": "https://pbs.twimg.com/profile_images/2/bob_normal.jpg",
+                                  "verified": false
+                                }
+                              }
+                            }
+                          },
+                          "note_tweet": {
+                            "is_expandable": true,
+                            "note_tweet_results": { "result": { "text": "A long post whose full body only lives in note_tweet, well past the preview cut." } }
+                          },
+                          "legacy": {
+                            "conversation_id_str": "1000000000000000002",
+                            "created_at": "Sun Nov 15 08:00:00 +0000 2026",
+                            "favorite_count": 1,
+                            "full_text": "A long post whose full body only lives in…",
+                            "lang": "en",
+                            "in_reply_to_status_id_str": "1000000000000000050",
+                            "in_reply_to_user_id_str": "900000000000000050",
+                            "in_reply_to_screen_name": "carol"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "entryId": "tweet-1000000000000000003",
+                "sortIndex": "1",
+                "content": {
+                  "entryType": "TimelineTimelineItem",
+                  "__typename": "TimelineTimelineItem",
+                  "itemContent": {
+                    "itemType": "TimelineTweet",
+                    "tweet_results": { "result": { "__typename": "TweetTombstone" } }
+                  }
+                }
+              },
+              {
+                "entryId": "cursor-top-1",
+                "sortIndex": "4",
+                "content": { "entryType": "TimelineTimelineCursor", "__typename": "TimelineTimelineCursor", "value": "TOP_CURSOR", "cursorType": "Top" }
+              },
+              {
+                "entryId": "cursor-bottom-1",
+                "sortIndex": "0",
+                "content": { "entryType": "TimelineTimelineCursor", "__typename": "TimelineTimelineCursor", "value": "BOTTOM_CURSOR_1", "cursorType": "Bottom" }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

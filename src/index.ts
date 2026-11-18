@@ -33,6 +33,9 @@ async function main() {
   // the `xdata` CLI, where output can be trimmed, piped, or written straight to
   // disk. What stays here is what MCP is actually better at: writes (confirm in
   // the conversation, act immediately) and counts/usage, whose payloads are tiny.
+  // Exception: the cookie session's account-scoped reads (For You / Following
+  // feeds, bookmarks) — no per-record billing, and no provider behind `xdata`'s
+  // other commands can serve them.
   const counts = config.official?.bearer ? new CountsClient(config.official) : null;
   const writer = new WriterClient(config.writer);
   const cookie = config.cookie ? new CookieClient(config.cookie) : null;

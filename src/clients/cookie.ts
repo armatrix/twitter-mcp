@@ -13,6 +13,7 @@ import { Cookie } from "tough-cookie";
 import { ClientTransaction } from "x-client-transaction-id";
 import { parseHTML } from "linkedom";
 import { normalizeTweetList, type NormalizedTweet } from "../lib/normalize-tweet.js";
+import { collectBookmarks, parseBookmarksPage } from "../lib/bookmarks-timeline.js";
 
 /** Public x.com web-client bearer (same one patched into agent-twitter-client dist). */
 const WEB_BEARER =
@@ -81,6 +82,67 @@ const CREATE_TWEET = {
   },
 } as const;
 
+/**
+ * Bookmarks timeline query as shipped by x.com web (fetched 26-11-18). Same
+ * provenance and refresh path as CREATE_TWEET, one hop further: the operation is
+ * not in main.<hash>.js but in the lazy chunk
+ * `shared~bundle.BookmarkFolders~bundle.Bookmarks.<hash>a.js` (chunk id and
+ * hash from the webpack map inlined in logged-in x.com/home) — grep it for
+ * `operationName:"Bookmarks"`. featureSwitches are that module's list; values
+ * from the logged-in /home featureSwitch config (responsive_web_made_on_x_label_enabled
+ * absent there -> false).
+ */
+const BOOKMARKS = {
+  queryId: "fjf5b5Lu82lYMSBRhppK2g",
+  features: {
+    rweb_video_screen_enabled: false,
+    rweb_cashtags_enabled: true,
+    profile_label_improvements_pcf_label_in_post_enabled: true,
+    responsive_web_profile_redirect_enabled: true,
+    rweb_tipjar_consumption_enabled: false,
+    verified_phone_label_enabled: false,
+    creator_subscriptions_tweet_preview_api_enabled: true,
+    responsive_web_graphql_timeline_navigation_enabled: true,
+    premium_content_api_read_enabled: false,
+    communities_web_enable_tweet_community_results_fetch: true,
+    c9s_tweet_anatomy_moderator_badge_enabled: true,
+    responsive_web_grok_analyze_button_fetch_trends_enabled: false,
+    responsive_web_grok_analyze_post_followups_enabled: false,
+    rweb_cashtags_composer_attachment_enabled: true,
+    responsive_web_jetfuel_frame: true,
+    rweb_sports_post_context_enabled: true,
+    x_elections_post_context_enabled: true,
+    responsive_web_grok_share_attachment_enabled: true,
+    responsive_web_grok_annotations_enabled: true,
+    articles_preview_enabled: true,
+    responsive_web_edit_tweet_api_enabled: true,
+    rweb_conversational_replies_downvote_enabled: false,
+    graphql_is_translatable_rweb_tweet_is_translatable_enabled: true,
+    view_counts_everywhere_api_enabled: true,
+    longform_notetweets_consumption_enabled: true,
+    responsive_web_twitter_article_tweet_consumption_enabled: true,
+    content_disclosure_indicator_enabled: true,
+    content_disclosure_ai_generated_indicator_enabled: true,
+    responsive_web_grok_show_grok_translated_post: true,
+    responsive_web_grok_analysis_button_from_backend: true,
+    post_ctas_fetch_enabled: false,
+    freedom_of_speech_not_reach_fetch_enabled: true,
+    standardized_nudges_misinfo: true,
+    tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled: true,
+    longform_notetweets_rich_text_read_enabled: true,
+    longform_notetweets_inline_media_enabled: false,
+    responsive_web_nested_quote_preview_enabled: true,
+    responsive_web_grok_image_annotation_enabled: true,
+    responsive_web_grok_imagine_annotation_enabled: true,
+    responsive_web_made_on_x_label_enabled: false,
+    responsive_web_grok_community_note_auto_translation_is_enabled: true,
+    responsive_web_enhance_cards_enabled: false,
+  },
+} as const;
+
+/** Upper bound on GraphQL round-trips for one fetchBookmarks call. */
+const BOOKMARKS_MAX_PAGES = 10;
+
 export interface CookieConfig {
   ct0: string;
   auth_token: string;
@@ -145,6 +207,36 @@ export class CookieClient {
     const seen = params.seen_tweet_ids ?? [];
     const raw = await this.scraper.fetchFollowingTimeline(count, seen);
     return { tweets: normalizeTweetList(raw) };
+  }
+
+  /**
+   * Read the logged-in account's bookmarks (newest bookmark first) via the web
+   * client's Bookmarks GraphQL query. Read-only. Paging and end-of-list rules:
+   * see `collectBookmarks`.
+   */
+  async fetchBookmarks(params: {
+    count?: number;
+    cursor?: string;
+  }): Promise<{ tweets: NormalizedTweet[]; next_cursor: string | null; source: string }> {
+    await this.ready;
+    const page = await collectBookmarks(
+      async (count, cursor) => {
+        const variables: Record<string, unknown> = { count, includePromotedContent: true };
+        if (cursor) variables.cursor = cursor;
+        const body = await this.graphqlGet(
+          "Bookmarks",
+          BOOKMARKS.queryId,
+          variables,
+          BOOKMARKS.features,
+          "https://x.com/i/bookmarks",
+        );
+        return parseBookmarksPage(body);
+      },
+      params.count ?? 20,
+      params.cursor,
+      BOOKMARKS_MAX_PAGES,
+    );
+    return { ...page, source: "cookie:bookmarks" };
   }
 
   /**
@@ -237,6 +329,61 @@ export class CookieClient {
       data: { id: tweetId, text: params.text },
       method: "cookie",
     };
+  }
+
+  /**
+   * GET a web-client GraphQL query with the same session headers sendTweet
+   * uses. GraphQL `errors` without `data` throw: a partial answer that looks
+   * complete is the worse failure.
+   */
+  private async graphqlGet(
+    operationName: string,
+    queryId: string,
+    variables: Record<string, unknown>,
+    features: Record<string, boolean>,
+    referer: string,
+  ): Promise<unknown> {
+    const path = `/i/api/graphql/${queryId}/${operationName}`;
+    const cookieHeader = await this.cookieHeader();
+    const ct0 = await this.ct0();
+    const transactionId = await this.transactionId("GET", path, cookieHeader);
+    const qs = new URLSearchParams({
+      variables: JSON.stringify(variables),
+      features: JSON.stringify(features),
+    });
+
+    const response = await fetch(`https://x.com${path}?${qs.toString()}`, {
+      method: "GET",
+      headers: {
+        ...BROWSER_HEADERS,
+        accept: "*/*",
+        "content-type": "application/json",
+        authorization: `Bearer ${WEB_BEARER}`,
+        cookie: cookieHeader,
+        "x-csrf-token": ct0,
+        "x-twitter-auth-type": "OAuth2Session",
+        "x-twitter-active-user": "yes",
+        "x-twitter-client-language": "en",
+        "x-client-transaction-id": transactionId,
+        referer,
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-origin",
+      },
+    });
+
+    const raw = await response.text();
+    let body: { data?: unknown; errors?: Array<{ code?: number; message: string }> };
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      throw new Error(`Cookie ${operationName}: HTTP ${response.status}, non-JSON body: ${raw.slice(0, 300)}`);
+    }
+    if (!response.ok || (body.errors?.length && !body.data)) {
+      const errs = body.errors?.map((e) => `[${e.code ?? "-"}] ${e.message}`).join("; ") ?? raw.slice(0, 300);
+      throw new Error(`Cookie ${operationName} error (HTTP ${response.status}): ${errs}`);
+    }
+    return body;
   }
 
   /** Cookie header (auth_token + ct0 + whatever X rotated in) from the Scraper jar. */

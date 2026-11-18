@@ -85,20 +85,23 @@ function cleanSource(raw: string): string {
 function normalizeAuthor(userResult: unknown): NormalizedAuthor {
   const u = asObj(userResult);
   const legacy = asObj(u?.legacy) ?? {};
-  const screenName = asStr(legacy.screen_name);
+  // Newer GraphQL user payloads moved screen_name / name / created_at out of
+  // `legacy` into `core`; read both so old and new shapes normalize alike.
+  const core = asObj(u?.core) ?? {};
+  const screenName = asStr(legacy.screen_name) || asStr(core.screen_name);
   return {
     type: "user",
     id: asStr(u?.rest_id) || asStr(u?.id_str),
     userName: screenName,
-    name: asStr(legacy.name),
+    name: asStr(legacy.name) || asStr(core.name),
     url: screenName ? `https://x.com/${screenName}` : "",
-    isVerified: asBool(legacy.verified),
+    isVerified: asBool(legacy.verified) || asBool(asObj(u?.verification)?.verified),
     isBlueVerified: asBool(u?.is_blue_verified),
-    followers: asNum(legacy.followers_count),
-    following: asNum(legacy.friends_count),
-    description: asStr(legacy.description),
-    location: asStr(legacy.location),
-    profilePicture: asStr(legacy.profile_image_url_https),
+    followers: asNum(legacy.followers_count ?? asObj(u?.relationship_counts)?.followers),
+    following: asNum(legacy.friends_count ?? asObj(u?.relationship_counts)?.following),
+    description: asStr(legacy.description) || asStr(asObj(u?.profile_bio)?.description),
+    location: asStr(legacy.location) || asStr(asObj(u?.location)?.location),
+    profilePicture: asStr(legacy.profile_image_url_https) || asStr(asObj(u?.avatar)?.image_url),
   };
 }
 
@@ -113,7 +116,8 @@ export function normalizeTweet(raw: unknown): NormalizedTweet | null {
   // Some GraphQL wrappers nest the actual tweet under .result or .tweet_results.result
   const inner =
     asObj(asObj(t.tweet_results)?.result) ?? asObj(t.result) ?? t;
-  const tw = inner;
+  // `TweetWithVisibilityResults` wraps the real tweet one level down.
+  const tw = inner.__typename === "TweetWithVisibilityResults" ? (asObj(inner.tweet) ?? inner) : inner;
 
   const restId = asStr(tw.rest_id);
   if (!restId) return null;
@@ -134,7 +138,10 @@ export function normalizeTweet(raw: unknown): NormalizedTweet | null {
     url: author.userName
       ? `https://x.com/${author.userName}/status/${restId}`
       : `https://x.com/i/web/status/${restId}`,
-    text: asStr(legacy.full_text),
+    // Long posts: legacy.full_text is the truncated preview, the whole body is in note_tweet.
+    text:
+      asStr(asObj(asObj(asObj(tw.note_tweet)?.note_tweet_results)?.result)?.text) ||
+      asStr(legacy.full_text),
     source: cleanSource(asStr(tw.source)),
     createdAt: asStr(legacy.created_at),
     lang: asStr(legacy.lang),

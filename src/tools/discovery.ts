@@ -107,5 +107,27 @@ export function registerDiscoveryTools(
         }
       },
     );
+
+    server.tool(
+      "get_bookmarks",
+      "Get the authenticated user's bookmarks (newest bookmark first). Read-only. Requires cookie client. " +
+        "Returns { tweets, next_cursor }; pass next_cursor back as `cursor` for the next page (null = no more). " +
+        "For bulk pulls prefer the `xdata bookmarks --out FILE` CLI, which keeps the payload out of context.",
+      {
+        count: z.number().int().positive().max(100).optional().describe("Tweets to fetch (default 20, max 100)"),
+        cursor: z.string().optional().describe("next_cursor from a previous get_bookmarks response"),
+      },
+      async ({ count, cursor }) => {
+        try {
+          const { source: _source, ...result } = await cookie.fetchBookmarks({ count, cursor });
+          return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }] };
+        } catch (err) {
+          return {
+            content: [{ type: "text" as const, text: `Error: ${(err as Error).message}` }],
+            isError: true,
+          };
+        }
+      },
+    );
   }
 }

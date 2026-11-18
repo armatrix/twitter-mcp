@@ -35,7 +35,12 @@ export function formatUsd(n: number): string {
   return n < 0.01 ? `$${n.toFixed(5)}` : `$${n.toFixed(2)}`;
 }
 
-export type Channel = "twitterapi.io" | "x-api-v2" | "cache";
+/**
+ * `cookie` = the logged-in web session (x.com GraphQL with the account's own
+ * cookies). Nobody bills it per record; it is logged at zero so the store still
+ * shows what was read through it.
+ */
+export type Channel = "twitterapi.io" | "x-api-v2" | "cookie" | "cache";
 
 /**
  * Which channel actually served a response, read off the provenance string the
@@ -51,6 +56,7 @@ export function channelOf(raw: unknown): Channel {
   if (r && typeof r === "object" && r.fallback) return "x-api-v2";
   const src = r && typeof r.source === "string" ? r.source : "";
   if (src.includes("twitterapi.io")) return "twitterapi.io";
+  if (src.startsWith("cookie:")) return "cookie";
   if (src.includes("x-api-v2") || src.includes("v2")) return "x-api-v2";
   // Unknown provenance is charged at the expensive rate on purpose: an
   // under-estimate is the failure mode that lets spend creep unnoticed.
@@ -58,11 +64,11 @@ export function channelOf(raw: unknown): Channel {
 }
 
 export function tweetCredits(channel: Channel, count: number): number {
-  if (channel === "cache") return 0;
+  if (channel === "cache" || channel === "cookie") return 0;
   return count * (channel === "x-api-v2" ? CREDITS.officialTweet : CREDITS.tweet);
 }
 
 export function profileCredits(channel: Channel, count: number): number {
-  if (channel === "cache") return 0;
+  if (channel === "cache" || channel === "cookie") return 0;
   return count * (channel === "x-api-v2" ? CREDITS.officialProfile : CREDITS.profile);
 }

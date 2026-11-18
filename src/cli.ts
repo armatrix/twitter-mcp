@@ -20,7 +20,8 @@ import { ReaderClient } from "./clients/reader.js";
 import { TwitterApiIoReader } from "./clients/reader-twitterapi.js";
 import { CountsClient } from "./clients/counts.js";
 import { CacheStore, defaultCachePath } from "./cache/store.js";
-import { CachedReader, DEFAULT_FRESH_TWEETS, DEFAULT_FRESH_USERS } from "./cache/cached-reader.js";
+import { CachedReader, DEFAULT_FRESH_TWEETS, DEFAULT_FRESH_USERS, recordFeed } from "./cache/cached-reader.js";
+import { CookieClient } from "./clients/cookie.js";
 import { syncMentions, syncTimeline, type SyncReport } from "./cache/incremental.js";
 import { CREDITS, CREDITS_PER_USD, creditsToUsd } from "./cache/cost.js";
 import type { CacheInfo, ReadPort } from "./cache/read-port.js";
@@ -169,6 +170,10 @@ READ (cheap channel, ~$0.00015/post)
   follows <source> <target> (100 credits)
   article <tweetId>         (100 credits)
   trends [woeid]
+
+ACCOUNT (logged-in cookie session from config.json — free, read-only)
+  bookmarks                 -n N (1..100, default 20)   --cursor C (next_cursor from a previous run)
+                            next_cursor is printed to stderr and saved in --out / --json output
 
 MONITOR (real-time stream — needs an active monitoring subscription)
   monitor list                          current monitored accounts
@@ -341,6 +346,18 @@ async function main() {
     case "article": {
       const r: any = await reader.getArticle(arg(0, "tweetId"));
       return emit([r], r, args, COST.article, "twitterapi.io:article", (x) => JSON.stringify(x).slice(0, 400));
+    }
+    case "bookmarks": {
+      if (!cfg.cookie) throw new Error("bookmarks needs cookie.ct0 + cookie.auth_token in config.json");
+      const cursor = typeof args.flags.cursor === "string" ? args.flags.cursor : undefined;
+      if (!Number.isInteger(n) || n < 1 || n > 100) throw new Error("bookmarks: -n expects 1..100");
+      const page = await new CookieClient(cfg.cookie).fetchBookmarks({ count: n, cursor });
+      // Account state, not a keyed record: never served from the store, but
+      // every tweet and author it carries is filed like any other read.
+      const r = store ? recordFeed(store, "getBookmarks", { count: n, cursor }, page) : page;
+      emit(page.tweets, r, args, 0, page.source, tweetRow);
+      if (!args.flags.quiet && !args.flags.q) console.error(`next_cursor=${page.next_cursor ?? "-"}`);
+      return;
     }
     case "trends": {
       const r: any = await reader.getTrends(p[0] ?? "1");
