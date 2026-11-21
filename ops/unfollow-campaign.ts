@@ -21,7 +21,7 @@ import { readFileSync, writeFileSync, existsSync } from "fs";
 
 const ME = "defi88888888";
 const CONFIG = "/Users/aaron/.twitter-mcp/config.json";
-const WATCHLIST = "/Users/aaron/PKM/40-Publish/social-ops/WATCHLIST.md";
+const WATCHLIST = "/Users/aaron/projects/lab/social-ops/WATCHLIST.md";
 const QUEUE = "/Users/aaron/.twitter-mcp/unfollow-queue.json";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
