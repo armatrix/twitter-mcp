@@ -82,7 +82,7 @@ function cleanSource(raw: string): string {
 /**
  * Extract the User node from a raw GraphQL `user_results.result` object.
  */
-function normalizeAuthor(userResult: unknown): NormalizedAuthor {
+export function normalizeAuthor(userResult: unknown): NormalizedAuthor {
   const u = asObj(userResult);
   const legacy = asObj(u?.legacy) ?? {};
   // Newer GraphQL user payloads moved screen_name / name / created_at out of

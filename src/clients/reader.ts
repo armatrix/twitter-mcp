@@ -1,199 +1,195 @@
-import type { Config } from "../config.js";
-import { TwitterApiIoReader } from "./reader-twitterapi.js";
-import { OfficialReader } from "./reader-official.js";
-import type { TimeWindow } from "../cache/read-port.js";
+import type { ReadOp, ReadPort, SearchFilters, TimeWindow } from "../cache/read-port.js";
+import { STATE_LABEL, redact, type ChannelName, type FailureKind, type ReadChannel } from "./channel.js";
 
 /**
- * Read port with two adapters behind it.
+ * The read port, routed over ordered channels.
  *
- * Primary  = twitterapi.io  ($0.00015/post, capability superset, full archive)
- * Fallback = official X API v2 ($0.005/post, ~33x more expensive)
+ * Each operation has a channel order (see `channels.ts`; default SocialData →
+ * official X API v2). The router tries them in turn:
  *
- * Why a fallback exists at all: on 26-07-20 twitterapi.io ran out of credits,
- * the key was cleared, and because there was exactly one read adapter the
- * conclusion drawn was "reads are dead" — which then poisoned downstream work
- * for weeks (a 26-09-09 report concluded a topic had no discussion when in
- * fact the channel was simply misconfigured). One provider going dark must
- * degrade cost, not capability.
+ * - channel not built (no key / not logged in) or lacks the method → skipped,
+ *   no request sent;
+ * - channel throws and its `classify()` says channel failure (gone, auth,
+ *   quota, throttle, down) → next channel;
+ * - channel throws a request error (tweet does not exist, bad parameter) →
+ *   rethrown at once: the next channel would answer the same, and the retry
+ *   would only cost money.
  *
- * Every fallback is **labelled** in the response (`fallback` field). A silent
+ * History: on 26-07-20 the single provider ran dry and "reads are dead" poisoned
+ * weeks of work; on 26-12-19 twitterapi.io answered 410 and the old fallback
+ * check (401/402/429/5xx only) did not recognise it, so every read errored
+ * instead of degrading. One provider going dark must degrade cost, not
+ * capability — so the router classifies failures by kind, and 410 is one.
+ *
+ * Every answer served by anything other than the first channel in its order is
+ * **labelled** (`fallback`), and every object answer carries `channel`. A silent
  * switch would be worse than the outage: the caller would keep believing it is
- * paying $0.00015/post while actually paying $0.005.
+ * paying $0.0002/post while actually paying $0.005.
  */
 
-/**
- * Failures worth retrying on the other provider.
- *
- * Two kinds: transport status codes, and `[provider-error]` — an HTTP 200 whose
- * body says `status: "error"`. The second kind matters more, because it is the
- * one that would otherwise surface as an empty-but-successful result.
- *
- * Deliberately NOT included: 400/404. Those mean the request itself is wrong,
- * so the other provider would fail identically and the retry would just cost money.
- */
-function isProviderOutage(err: unknown): boolean {
-  const m = (err as Error)?.message ?? "";
-  // 401 bad/rotated key · 402 out of credits · 429 throttle · 5xx down
-  return /\b(401|402|429|5\d\d)\b/.test(m) || m.includes("[provider-error]");
+export interface Attempt {
+  channel: ChannelName;
+  /** Why this channel did not serve: a failure kind, or why it was skipped. */
+  outcome: FailureKind | "unconfigured" | "unsupported";
+  detail: string;
 }
 
-type Outcome = { value: unknown; fallback?: { from: string; to: string; reason: string } };
+/** Thrown when no channel in the order could serve; carries every attempt. */
+export class NoChannelError extends Error {
+  readonly op: ReadOp;
+  readonly attempts: Attempt[];
+  constructor(op: ReadOp, attempts: Attempt[]) {
+    const lines = attempts.map((a) => `  - ${a.channel}: ${OUTCOME_LABEL[a.outcome]} — ${a.detail}`);
+    super(`${op}: 没有可用通道\n${lines.join("\n")}`);
+    this.name = "NoChannelError";
+    this.op = op;
+    this.attempts = attempts;
+  }
+}
 
-export class ReaderClient {
-  private primary: TwitterApiIoReader | null;
-  private official: OfficialReader;
+const OUTCOME_LABEL: Record<Attempt["outcome"], string> = {
+  ...STATE_LABEL,
+  unconfigured: "不可用",
+  unsupported: "不支持此操作",
+};
 
-  constructor(config: Config) {
-    this.primary = config.reader?.api_key ? new TwitterApiIoReader(config.reader) : null;
-    this.official = new OfficialReader(config.writer);
+export interface RouterSetup {
+  channels: Map<ChannelName, ReadChannel>;
+  missing: Map<ChannelName, string>;
+  order: Record<ReadOp, ChannelName[]>;
+}
+
+export class ReaderClient implements ReadPort {
+  private channels: Map<ChannelName, ReadChannel>;
+  private missing: Map<ChannelName, string>;
+  readonly order: Record<ReadOp, ChannelName[]>;
+
+  constructor(setup: RouterSetup) {
+    this.channels = setup.channels;
+    this.missing = setup.missing;
+    this.order = setup.order;
   }
 
   /**
-   * Run `pick(primary)`; on a provider outage run `pick(official)` and tag the
-   * result. `officialSupports=false` means the official API has no equivalent
-   * endpoint, so the primary error is the real answer and must propagate.
+   * First channel in `op`'s order that is built and implements it — i.e. where
+   * the next request would go. The cache values its hits at this price.
    */
-  private async route<T>(
-    op: string,
-    onPrimary: (c: TwitterApiIoReader) => Promise<T>,
-    onOfficial: ((c: OfficialReader) => Promise<T>) | null
-  ): Promise<T> {
-    if (this.primary) {
+  firstAvailable(op: ReadOp): ChannelName | null {
+    for (const name of this.order[op]) {
+      const ch = this.channels.get(name);
+      if (ch && typeof ch[op] === "function") return name;
+    }
+    return null;
+  }
+
+  private async route<T>(op: ReadOp, call: (c: ReadChannel) => Promise<T>): Promise<T> {
+    const attempts: Attempt[] = [];
+    for (const name of this.order[op]) {
+      const ch = this.channels.get(name);
+      if (!ch) {
+        attempts.push({ channel: name, outcome: "unconfigured", detail: this.missing.get(name) ?? "未构建" });
+        continue;
+      }
+      if (typeof ch[op] !== "function") {
+        attempts.push({ channel: name, outcome: "unsupported", detail: `${name} 没有 ${op}` });
+        continue;
+      }
       try {
-        return await onPrimary(this.primary);
+        const value = await call(ch);
+        return stamp(value, name, attempts);
       } catch (err) {
-        if (!onOfficial || !isProviderOutage(err)) throw err;
-        const reason = (err as Error).message.slice(0, 200);
-        const out = await onOfficial(this.official);
-        return tag(out, {
-          from: "twitterapi.io",
-          to: "x-api-v2 (OAuth 1.0a)",
-          reason: `${op}: ${reason}`,
-        });
+        const kind = ch.classify(err);
+        if (kind === null) throw err;
+        attempts.push({ channel: name, outcome: kind, detail: redact((err as Error).message ?? String(err)).slice(0, 240) });
       }
     }
-    if (!onOfficial) {
-      throw new Error(
-        `${op} is only available via twitterapi.io, and reader.api_key is not configured in config.json.`
-      );
-    }
-    const out = await onOfficial(this.official);
-    return tag(out, {
-      from: "twitterapi.io",
-      to: "x-api-v2 (OAuth 1.0a)",
-      reason: `${op}: no reader.api_key configured`,
-    });
+    throw new NoChannelError(op, attempts);
   }
 
-  searchTweets(
-    query: string,
-    queryType = "Latest",
-    filters?: { min_likes?: number; min_followers?: number; max_results?: number; exclude_replies?: boolean }
-  ) {
-    return this.route(
-      "searchTweets",
-      (c) => c.searchTweets(query, queryType, filters),
-      (c) => c.searchTweets(query, queryType, filters)
-    );
+  searchTweets(query: string, queryType = "Latest", filters?: SearchFilters) {
+    return this.route("searchTweets", (c) => c.searchTweets!(query, queryType, filters));
   }
-
   searchTweetsFullArchive(query: string, maxResults = 20) {
-    return this.route(
-      "searchTweetsFullArchive",
-      (c) => c.searchTweetsFullArchive(query, maxResults),
-      (c) => c.searchTweetsFullArchive(query, maxResults)
-    );
+    return this.route("searchTweetsFullArchive", (c) => c.searchTweetsFullArchive!(query, maxResults));
   }
-
   getTweets(tweetIds: string[]) {
-    return this.route("getTweets", (c) => c.getTweets(tweetIds), (c) => c.getTweets(tweetIds));
+    return this.route("getTweets", (c) => c.getTweets!(tweetIds));
   }
-
   getUserInfo(userName: string) {
-    return this.route("getUserInfo", (c) => c.getUserInfo(userName), (c) => c.getUserInfo(userName));
+    return this.route("getUserInfo", (c) => c.getUserInfo!(userName));
   }
-
   getUserTimeline(userName: string, count: number) {
-    return this.route(
-      "getUserTimeline",
-      (c) => c.getUserTimeline(userName, count),
-      (c) => c.getUserTimeline(userName, count)
-    );
+    return this.route("getUserTimeline", (c) => c.getUserTimeline!(userName, count));
   }
-
+  getTweetTimelineByUserId(userId: string, opts?: { cursor?: string; includeReplies?: boolean }) {
+    return this.route("getTweetTimelineByUserId", (c) => c.getTweetTimelineByUserId!(userId, opts));
+  }
   getUserFollowers(userName: string, pageSize: number) {
-    return this.route(
-      "getUserFollowers",
-      (c) => c.getUserFollowers(userName, pageSize),
-      (c) => c.getUserFollowers(userName, pageSize)
-    );
+    return this.route("getUserFollowers", (c) => c.getUserFollowers!(userName, pageSize));
   }
-
   getUserFollowing(userName: string, count: number) {
-    return this.route(
-      "getUserFollowing",
-      (c) => c.getUserFollowing(userName, count),
-      (c) => c.getUserFollowing(userName, count)
-    );
+    return this.route("getUserFollowing", (c) => c.getUserFollowing!(userName, count));
   }
-
   getUserMentions(userName: string, cursor?: string, window?: TimeWindow) {
-    return this.route(
-      "getUserMentions",
-      (c) => c.getUserMentions(userName, cursor, window),
-      (c) => c.getUserMentions(userName, cursor, window)
-    );
+    return this.route("getUserMentions", (c) => c.getUserMentions!(userName, cursor, window));
   }
-
   getTweetReplies(tweetId: string, cursor?: string) {
-    return this.route(
-      "getTweetReplies",
-      (c) => c.getTweetReplies(tweetId, cursor),
-      (c) => c.getTweetReplies(tweetId, cursor)
-    );
+    return this.route("getTweetReplies", (c) => c.getTweetReplies!(tweetId, cursor));
   }
-
   getTweetQuotes(tweetId: string, cursor?: string, window?: TimeWindow) {
-    return this.route(
-      "getTweetQuotes",
-      (c) => c.getTweetQuotes(tweetId, cursor, window),
-      (c) => c.getTweetQuotes(tweetId, cursor, window)
-    );
+    return this.route("getTweetQuotes", (c) => c.getTweetQuotes!(tweetId, cursor, window));
   }
-
   getTweetThread(tweetId: string, cursor?: string) {
-    return this.route(
-      "getTweetThread",
-      (c) => c.getTweetThread(tweetId, cursor),
-      (c) => c.getTweetThread(tweetId, cursor)
-    );
+    return this.route("getTweetThread", (c) => c.getTweetThread!(tweetId, cursor));
   }
-
   getTrends(woeid: string) {
-    return this.route("getTrends", (c) => c.getTrends(woeid), (c) => c.getTrends(woeid));
+    return this.route("getTrends", (c) => c.getTrends!(woeid));
   }
-
-  // --- primary-only: X API v2 has no equivalent endpoint, so no fallback ---
-
-  /** v2 has no user-search endpoint. */
   searchUsers(query: string, cursor?: string) {
-    return this.route("searchUsers", (c) => c.searchUsers(query, cursor), null);
+    return this.route("searchUsers", (c) => c.searchUsers!(query, cursor));
   }
-
-  /** v2 cannot read long-form article bodies. */
   getArticle(tweetId: string) {
-    return this.route("getArticle", (c) => c.getArticle(tweetId), null);
+    return this.route("getArticle", (c) => c.getArticle!(tweetId));
   }
-
   getArticleMarkdown(tweetId: string) {
-    return this.route("getArticleMarkdown", (c) => c.getArticleMarkdown(tweetId), null);
+    return this.route("getArticleMarkdown", (c) => c.getArticleMarkdown!(tweetId));
+  }
+  getRetweeters(tweetId: string, cursor?: string) {
+    return this.route("getRetweeters", (c) => c.getRetweeters!(tweetId, cursor));
+  }
+  getVerifiedFollowers(userIdOrName: string, cursor?: string) {
+    return this.route("getVerifiedFollowers", (c) => c.getVerifiedFollowers!(userIdOrName, cursor));
+  }
+  batchUserInfo(userIds: string[]) {
+    return this.route("batchUserInfo", (c) => c.batchUserInfo!(userIds));
+  }
+  getUserAbout(userName: string) {
+    return this.route("getUserAbout", (c) => c.getUserAbout!(userName));
+  }
+  checkFollowRelationship(sourceUserName: string, targetUserName: string) {
+    return this.route("checkFollowRelationship", (c) => c.checkFollowRelationship!(sourceUserName, targetUserName));
+  }
+  getFollowerIds(userName: string, opts?: { count?: number; cursor?: string }) {
+    return this.route("getFollowerIds", (c) => c.getFollowerIds!(userName, opts));
   }
 }
 
-/** Attach provenance without changing the payload's shape for existing callers. */
-function tag<T>(value: T, fallback: { from: string; to: string; reason: string }): T {
-  if (value && typeof value === "object" && !Array.isArray(value)) {
-    return { ...(value as object), fallback } as T;
+/**
+ * Attach provenance without changing the payload's shape: `channel` always,
+ * `fallback` when an earlier channel in the order was skipped or failed.
+ */
+function stamp<T>(value: T, channel: ChannelName, attempts: Attempt[]): T {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const out: Record<string, unknown> = { ...(value as object), channel };
+  if (attempts.length > 0) {
+    out.fallback = {
+      from: attempts[0]!.channel,
+      to: channel,
+      // For a skipped channel the short reason ("无 key", "未登录") is the useful part.
+      reason: attempts
+        .map((a) => `${a.channel}: ${a.outcome === "unconfigured" ? a.detail.split("（")[0] : OUTCOME_LABEL[a.outcome]}`)
+        .join("; "),
+    };
   }
-  return value;
+  return out as T;
 }

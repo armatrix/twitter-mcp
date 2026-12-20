@@ -18,7 +18,7 @@
 
 import type { ReadPort } from "./read-port.js";
 import type { CacheStore } from "./store.js";
-import { CREDITS, creditsToUsd } from "./cost.js";
+import { channelOf, creditsToUsd, tweetCredits } from "./cost.js";
 
 /** advanced_search and the mentions endpoint both page at 20. */
 const PAGE_SIZE = 20;
@@ -74,7 +74,7 @@ function accounting(result: unknown, records: number): { spent: number; fresh: n
       estimated: false,
     };
   }
-  return { spent: creditsToUsd(records * CREDITS.tweet), fresh: 0, estimated: true };
+  return { spent: creditsToUsd(tweetCredits(channelOf(result), records)), fresh: 0, estimated: true };
 }
 
 function epochOf(raw: unknown): number | null {

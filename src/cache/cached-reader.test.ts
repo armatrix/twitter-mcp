@@ -42,7 +42,7 @@ class StubReader implements ReadPort {
   queries: string[] = [];
   tweetsById = new Map<string, unknown>();
   searchResults: unknown[][] = [];
-  source = "twitterapi.io:stub";
+  source = "socialdata:stub";
   fallback: unknown = undefined;
 
   private feed(tweets: unknown[]) {
@@ -125,6 +125,34 @@ class StubReader implements ReadPort {
     this.calls.push("getArticleMarkdown");
     return "";
   }
+  async getRetweeters(): Promise<unknown> {
+    this.calls.push("getRetweeters");
+    return { users: [], source: this.source };
+  }
+  async getVerifiedFollowers(): Promise<unknown> {
+    this.calls.push("getVerifiedFollowers");
+    return { users: [], source: this.source };
+  }
+  async batchUserInfo(): Promise<unknown> {
+    this.calls.push("batchUserInfo");
+    return { users: [], source: this.source };
+  }
+  async getUserAbout(): Promise<unknown> {
+    this.calls.push("getUserAbout");
+    return { data: {}, source: this.source };
+  }
+  async checkFollowRelationship(): Promise<unknown> {
+    this.calls.push("checkFollowRelationship");
+    return { data: {}, source: this.source };
+  }
+  async getTweetTimelineByUserId(): Promise<unknown> {
+    this.calls.push("getTweetTimelineByUserId");
+    return this.feed([]);
+  }
+  async getFollowerIds(): Promise<unknown> {
+    this.calls.push("getFollowerIds");
+    return { ids: [], source: this.source };
+  }
 }
 
 type Feed = { tweets: unknown[]; cache: { hits: number; misses: number; saved_usd: number; spent_usd: number; missing_ids?: string[]; billed?: number } };
@@ -151,12 +179,12 @@ test("the second identical read does not call the API at all", async () => {
 
   const first = (await reader.getTweets([A, B])) as Feed;
   expect(first.cache).toMatchObject({ hits: 0, misses: 2, saved_usd: 0 });
-  expect(first.cache.spent_usd).toBeCloseTo(0.0003, 10);
+  expect(first.cache.spent_usd).toBeCloseTo(0.0004, 10);
   expect(stub.calls).toEqual(["getTweets:" + A + "," + B]);
 
   const second = (await reader.getTweets([A, B])) as Feed;
   expect(second.cache).toMatchObject({ hits: 2, misses: 0, spent_usd: 0 });
-  expect(second.cache.saved_usd).toBeCloseTo(0.0003, 10);
+  expect(second.cache.saved_usd).toBeCloseTo(0.0004, 10);
   // The assertion that matters: no new call, therefore no new charge.
   expect(stub.calls).toHaveLength(1);
   expect(second.tweets).toHaveLength(2);
@@ -227,10 +255,10 @@ test("a locally filtered search reports the page it was billed for, not the rows
   // One row on screen, a full page paid for.
   expect(res.cache.misses).toBe(1);
   expect(res.cache.billed).toBe(20);
-  expect(res.cache.spent_usd).toBeCloseTo(0.003, 10);
+  expect(res.cache.spent_usd).toBeCloseTo(0.004, 10);
 });
 
-test("a fallback read is priced at the official channel's 33x rate", async () => {
+test("a fallback read is priced at the official channel's 25x rate", async () => {
   stub.fallback = { from: "twitterapi.io", to: "x-api-v2", reason: "402" };
   const reader = new CachedReader(stub, store);
   const res = (await reader.getTweets([A])) as Feed;
@@ -243,7 +271,7 @@ test("profiles are cached under their handle, case-insensitively", async () => {
   stub.calls = [];
   const hit = (await reader.getUserInfo("arc")) as { source: string; cache: { hits: number; saved_usd: number } };
   expect(hit.cache.hits).toBe(1);
-  expect(hit.cache.saved_usd).toBeCloseTo(0.00018, 10);
+  expect(hit.cache.saved_usd).toBeCloseTo(0.0002, 10);
   expect(hit.source).toBe("cache:users");
   expect(stub.calls).toEqual([]);
 });

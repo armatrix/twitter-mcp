@@ -3,10 +3,9 @@ import { homedir } from "os";
 import { resolve } from "path";
 
 /**
- * Primary read provider (twitterapi.io). Cleared 26-07-20 when its credits ran
- * out, re-keyed 26-09-10. Absent or empty `api_key` is legal — `ReaderClient`
- * then serves every read from the official API and labels each response as a
- * fallback, so a missing key degrades cost, never capability.
+ * twitterapi.io. Primary read provider 26-09-10 … 26-12-19, then permanently
+ * discontinued (HTTP 410 on every route). The key is still read so the channel
+ * can be re-enabled by naming `twitterapi.io` in `channels.order`.
  */
 export interface ReaderConfig {
   provider: string;
@@ -43,11 +42,37 @@ export interface DefaultsConfig {
   dm_count?: number;
 }
 
+/**
+ * SocialData (primary read channel since 26-12-20). The key may live here, in
+ * `SOCIALDATA_API_KEY`, or in the local credential store
+ * (`cred get socialdata SOCIALDATA_API_KEY`) — first one found wins. No key
+ * anywhere is legal: the channel is skipped and reads go to the next channel.
+ */
+export interface SocialDataConfig {
+  api_key?: string;
+}
+
+/**
+ * Channel routing. `order` maps a read operation (method name, e.g.
+ * `searchTweets`) — or `default` for the bulk-read group — to the channels to
+ * try, in order. Env overrides: `XDATA_CHANNELS` (bulk group) and
+ * `XDATA_CHANNELS_<OP>` (e.g. `XDATA_CHANNELS_SEARCH_TWEETS`), comma-separated.
+ * Channel names: socialdata, x-api-v2, cookie, twitterapi.io.
+ */
+export interface ChannelsConfig {
+  order?: Record<string, string[]>;
+  /** Cookie-carrying requests allowed per UTC day (env XDATA_COOKIE_DAILY_LIMIT). Default 100. */
+  cookie_daily_limit?: number;
+}
+
 export interface Config {
+  /** twitterapi.io — discontinued 26-12-19; only used if named in a channel order. */
   reader?: ReaderConfig;
+  socialdata?: SocialDataConfig;
   official?: OfficialAppConfig;
   writer: WriterConfig;
   cookie?: CookieConfig;
+  channels?: ChannelsConfig;
   defaults: DefaultsConfig;
 }
 

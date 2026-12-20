@@ -10,36 +10,44 @@
  * default output here is a compact table, raw JSON is opt-in, and `--out`
  * writes the full payload to a file and prints only what it wrote.
  *
- * Second reason: money. Every command prints an estimated cost, because both
- * providers bill per returned record and it is otherwise invisible until the
- * dashboard updates.
+ * Second reason: money. Every command prints an estimated cost, because the
+ * paid channels bill per returned record and it is otherwise invisible until
+ * the dashboard updates.
+ *
+ * Reads go through `ReaderClient`, which walks each operation's channel order
+ * (default SocialData → official X API v2; see `clients/channels.ts`). `xdata
+ * status` shows which channels are live and the order in force.
  */
 
 import { loadConfig } from "./config.js";
 import { ReaderClient } from "./clients/reader.js";
 import { TwitterApiIoReader } from "./clients/reader-twitterapi.js";
 import { CountsClient } from "./clients/counts.js";
+import { buildChannels, READ_OPS, type ChannelSet } from "./clients/channels.js";
+import { STATE_LABEL, CHANNEL_NAMES, type ChannelName, type ProbeResult } from "./clients/channel.js";
+import { utcDay } from "./clients/reader-cookie.js";
 import { CacheStore, defaultCachePath } from "./cache/store.js";
 import { CachedReader, DEFAULT_FRESH_TWEETS, DEFAULT_FRESH_USERS, recordFeed } from "./cache/cached-reader.js";
-import { CookieClient } from "./clients/cookie.js";
 import { syncMentions, syncTimeline, type SyncReport } from "./cache/incremental.js";
-import { CREDITS, CREDITS_PER_USD, creditsToUsd } from "./cache/cost.js";
+import { CREDITS_PER_USD, channelOf, creditsToUsd, priceOf, type PriceItem } from "./cache/cost.js";
 import type { CacheInfo, ReadPort } from "./cache/read-port.js";
 import { readFileSync, writeFileSync } from "fs";
 
 const CONFIG_PATH = process.env.TWITTER_MCP_CONFIG ?? `${process.env.HOME}/.twitter-mcp/config.json`;
 
-// twitterapi.io: 1 USD = 100,000 credits. Prices live in cache/cost.ts as
-// integer credits (the only form that sums without drift); these are the
-// display-side conversions for commands the cache does not account for itself.
 const CR = 1 / CREDITS_PER_USD;
-const COST = {
-  tweet: creditsToUsd(CREDITS.tweet), // $0.00015
-  profile: creditsToUsd(CREDITS.profile), // $0.00018
-  followerItem: creditsToUsd(CREDITS.followerItem), // 1-3 credits, tiered by page size
-  article: creditsToUsd(CREDITS.article),
-  relationship: creditsToUsd(CREDITS.relationship),
-};
+
+/** Estimated USD for `count` units on whichever channel served `raw` (used when the cache did not account for it). */
+function est(raw: unknown, item: PriceItem, count = 1): number {
+  return creditsToUsd(priceOf(channelOf(raw), item, count));
+}
+
+/** `channel:source` plus a loud marker when an earlier channel in the order was skipped or failed. */
+function srcOf(raw: any): string {
+  const src = String(raw?.source ?? "?");
+  const fb = raw?.fallback ? `  ⚠️FALLBACK(${raw.fallback.reason})` : "";
+  return src + fb;
+}
 
 type Args = {
   cmd: string;
@@ -153,46 +161,67 @@ const userRow = (u: any) =>
 
 const args_ = parseArgs(process.argv.slice(2));
 
-const HELP = `xdata — X data CLI (twitterapi.io primary, official X API v2 fallback + counts)
+const HELP = `xdata — X data CLI over ordered read channels
 
-READ (cheap channel, ~$0.00015/post)
-  search <query>            --top --min-likes N --min-followers N -n N
+CHANNELS (each read tries its channels in order; see \`xdata status\`)
+  socialdata     primary. $0.0002/item. key: config socialdata.api_key | env SOCIALDATA_API_KEY
+                 | cred get socialdata SOCIALDATA_API_KEY  (no key → skipped, no request)
+  x-api-v2       official fallback. $0.005/post, $0.010/user — only when the channel before it fails
+  cookie         logged-in web session (Aaron's main account). Only: bookmarks, article, usersearch,
+                 trends. Daily cap (default 100) requests (UTC day), counted in the local store.
+                 Never used for search / timeline / followers.
+  twitterapi.io  discontinued 26-12-19 (HTTP 410). Disabled; re-enable by naming it in an order.
+
+  Default order — bulk reads (search, tweets, timeline, mentions, replies, quotes, thread, user,
+  batch-users, followers, followings, follower-ids, verified-followers, retweeters, about, follows):
+    socialdata → x-api-v2
+  article: socialdata → cookie    usersearch: cookie    trends: x-api-v2 → cookie
+
+  Change the order (comma-separated channel names; most specific wins):
+    XDATA_CHANNELS=x-api-v2,socialdata          bulk group
+    XDATA_CHANNELS_SEARCH_TWEETS=socialdata     one operation (method name in UPPER_SNAKE)
+    config.json "channels": { "order": { "default": [...], "getArticle": [...] },
+                              "cookie_daily_limit": 100 }
+    XDATA_COOKIE_DAILY_LIMIT=N                  cookie requests per UTC day
+
+  status                    probe every channel once (no key → no request) and print the order
+  status --offline          print configuration only, send nothing
+  status --only cookie      probe just the named channel(s), comma-separated
+
+READ
+  search <query>            --top --min-likes N --min-followers N -n N --no-replies
   tweets <id,id,...>
   timeline <handle>         -n N
-  timeline-id <userId>
+  timeline-id <userId>      --replies
   mentions <handle>
   replies <tweetId>         quotes <tweetId>   thread <tweetId>   retweeters <tweetId>
   user <handle>             about <handle>     usersearch <query>
-  batch-users <id,id,...>   (bulk profiles, cheaper per user)
+  batch-users <id,id,...>   (bulk profiles)
   followers <handle>        followings <handle>   -n N
-  follower-ids <handle>     -n N   (IDs only — cheapest graph pull)
+  follower-ids <handle>     -n N   (SocialData has no ids-only endpoint: billed as followers)
   verified-followers <handle|userId>
-  follows <source> <target> (100 credits)
-  article <tweetId>         (100 credits)
+  follows <source> <target> ($0.004 on SocialData)
+  article <tweetId>         (Markdown in the payload; --md prints it)
   trends [woeid]
 
-ACCOUNT (logged-in cookie session from config.json — free, read-only)
+ACCOUNT (cookie session — counts against the daily cap)
   bookmarks                 -n N (1..100, default 20)   --cursor C (next_cursor from a previous run)
                             next_cursor is printed to stderr and saved in --out / --json output
 
-MONITOR (real-time stream — needs an active monitoring subscription)
-  monitor list                          current monitored accounts
-  monitor add <handle,...>              add accounts (idempotent: skips ones already there)
-  monitor add --from-file F [--levels L0,L1]   pull handles out of a markdown list file
-  monitor remove <handle,...>
-  monitor sync --from-file F [--levels ...]    add what's missing, report what's extra
+MONITOR (twitterapi.io stream — discontinued 26-12-19; kept for reference, every call answers 410)
+  monitor list | add <handle,...> | add --from-file F [--levels L0,L1] | remove <handle,...> | sync --from-file F
 
-AGGREGATE (official, billed PER REQUEST, does not touch the 3M post-read cap)
+AGGREGATE (official, billed PER REQUEST, does not touch the post-read cap)
   counts <query>            --hour --day --minute --all --from ISO --to ISO
-  usage                     both providers' balance + spend
+  usage                     SocialData balance, official post-read usage, cookie requests today
 
 LOCAL STORE (on by default — repeat reads of the same record are free)
   sync timeline <handle>    pull only posts newer than last run (server-side window)
   sync mentions <handle>    pull new mentions (cursor-paged, stops at known records)
   --pages N                 page cap per sync run = spend cap (default 5, 20/page)
-  cache stats               what is stored, what it cost, what it saved
+  cache stats               what is stored, what it cost (per channel), what it saved
   cache gc --older-than N   drop records older than N seconds (spend ledger kept)
-  --no-cache                bypass the store entirely
+  --no-cache                bypass cached records (the store still holds the cookie budget)
   --db PATH                 use another store file (default $TWITTER_MCP_CACHE
                             or cache.sqlite beside config.json)
   --refresh                 re-fetch and overwrite even if fresh
@@ -215,18 +244,24 @@ async function main() {
   if (args.cmd === "cache") return cacheCommand(args);
 
   const cfg = loadConfig(CONFIG_PATH);
-  const live = new ReaderClient(cfg);
-  const direct = cfg.reader?.api_key ? new TwitterApiIoReader(cfg.reader) : null;
-  const counts = cfg.official?.bearer ? new CountsClient(cfg.official) : null;
 
-  // The store wraps the client rather than living inside it, so `--no-cache`
-  // is a genuine bypass: the same code path, one fewer layer.
+  // The store holds two things: cached records (skippable with --no-cache) and
+  // the cookie channel's daily request count (never skippable — without it the
+  // cap would reset on every run).
   const bypass = Boolean(args.flags["no-cache"]);
-  const store = bypass ? null : CacheStore.open(args.flags.db as string | undefined);
+  const db = CacheStore.open(args.flags.db as string | undefined);
   // Close on the way out so SQLite checkpoints the WAL: otherwise the store
   // file on its own is not a complete database, and anyone who copies or backs
   // it up gets one that reads as empty.
-  if (store) process.on("exit", () => store.close());
+  process.on("exit", () => db.close());
+  const store = bypass ? null : db;
+
+  const set = buildChannels(cfg, { budgetStore: db, lookupUserId: (h) => db.userIdFor(h) });
+  if (args.cmd === "status") return statusCommand(cfg, set, args);
+
+  const live = new ReaderClient(set);
+  const counts = cfg.official?.bearer ? new CountsClient(cfg.official) : null;
+
   const freshOverride = args.flags["fresh-within"] !== undefined ? Number(args.flags["fresh-within"]) : undefined;
   if (freshOverride !== undefined && !Number.isFinite(freshOverride)) {
     throw new Error("--fresh-within expects a number of seconds");
@@ -236,18 +271,18 @@ async function main() {
         refresh: Boolean(args.flags.refresh),
         freshWithinTweets: freshOverride,
         freshWithinUsers: freshOverride,
-        // A hit avoids the cost of the channel that would serve the retry —
-        // without a primary key that retry is the 33x-dearer official one.
-        refetchChannel: cfg.reader?.api_key ? "twitterapi.io" : "x-api-v2",
+        // A hit avoids the cost of the channel that would serve the retry.
+        refetchChannel: live.firstAvailable("getTweets") ?? "x-api-v2",
       })
     : live;
 
   const p = args.positional;
   const n = num(args.flags.n ?? args.flags.limit, 20)!;
 
+  /** twitterapi.io, for the monitor subcommands only (the provider is discontinued). */
   const needDirect = () => {
-    if (!direct) throw new Error("this command needs reader.api_key (twitterapi.io) in config.json");
-    return direct;
+    if (!cfg.reader?.api_key) throw new Error("monitor needs reader.api_key (twitterapi.io, discontinued 26-12-19)");
+    return new TwitterApiIoReader(cfg.reader);
   };
   const needCounts = () => {
     if (!counts) throw new Error("this command needs official.bearer in config.json");
@@ -268,101 +303,112 @@ async function main() {
         min_followers: num(args.flags["min-followers"]),
         exclude_replies: Boolean(args.flags["no-replies"]),
       });
-      return emit(r.tweets, r, args, r.tweets.length * COST.tweet, r.source + (r.fallback ? " ⚠️FALLBACK" : ""), tweetRow);
+      return emit(r.tweets, r, args, est(r, "tweet", r.tweets.length), srcOf(r), tweetRow);
     }
     case "tweets": {
       const r: any = await reader.getTweets(arg(0, "tweet ids").split(","));
-      return emit(r.tweets, r, args, r.tweets.length * COST.tweet, r.source, tweetRow);
+      return emit(r.tweets, r, args, est(r, "tweet", r.tweets.length), srcOf(r), tweetRow);
     }
     case "timeline": {
       const r: any = await reader.getUserTimeline(arg(0, "handle"), n);
-      return emit(r.tweets, r, args, 20 * COST.tweet, r.source, tweetRow);
+      return emit(r.tweets, r, args, est(r, "tweet", r.tweets.length), srcOf(r), tweetRow);
     }
     case "timeline-id": {
-      const r: any = await needDirect().getTweetTimelineByUserId(arg(0, "userId"));
-      return emit(r.tweets, r, args, r.tweets.length * COST.tweet, r.source, tweetRow);
+      const r: any = await reader.getTweetTimelineByUserId(arg(0, "userId"), { includeReplies: Boolean(args.flags.replies) });
+      return emit(r.tweets, r, args, est(r, "tweet", r.tweets.length), srcOf(r), tweetRow);
     }
     case "mentions": {
       const r: any = await reader.getUserMentions(arg(0, "handle"));
-      return emit(r.tweets, r, args, r.tweets.length * COST.tweet, r.source, tweetRow);
+      return emit(r.tweets, r, args, est(r, "tweet", r.tweets.length), srcOf(r), tweetRow);
     }
     case "replies": {
       const r: any = await reader.getTweetReplies(arg(0, "tweetId"));
-      return emit(r.tweets, r, args, r.tweets.length * COST.tweet, r.source, tweetRow);
+      return emit(r.tweets, r, args, est(r, "tweet", r.tweets.length), srcOf(r), tweetRow);
     }
     case "quotes": {
       const r: any = await reader.getTweetQuotes(arg(0, "tweetId"));
-      return emit(r.tweets, r, args, r.tweets.length * COST.tweet, r.source, tweetRow);
+      return emit(r.tweets, r, args, est(r, "tweet", r.tweets.length), srcOf(r), tweetRow);
     }
     case "thread": {
       const r: any = await reader.getTweetThread(arg(0, "tweetId"));
-      return emit(r.tweets, r, args, r.tweets.length * COST.tweet, r.source, tweetRow);
+      return emit(r.tweets, r, args, est(r, "tweet", r.tweets.length), srcOf(r), tweetRow);
     }
     case "retweeters": {
-      const r: any = await needDirect().getRetweeters(arg(0, "tweetId"));
+      const r: any = await reader.getRetweeters(arg(0, "tweetId"));
       const users = r.users ?? [];
-      return emit(users, r, args, users.length * COST.profile, "twitterapi.io:tweet/retweeters", userRow);
+      return emit(users, r, args, est(r, "followerItem", users.length), srcOf(r), userRow);
     }
     case "user": {
       const r: any = await reader.getUserInfo(arg(0, "handle"));
-      return emit([r.author], r, args, COST.profile, r.source, userRow);
+      return emit([r.author], r, args, est(r, "profile"), srcOf(r), userRow);
     }
     case "about": {
-      const r: any = await needDirect().getUserAbout(arg(0, "handle"));
-      return emit([r.data ?? r], r, args, COST.profile, "twitterapi.io:user_about", (x) => JSON.stringify(x));
+      const r: any = await reader.getUserAbout(arg(0, "handle"));
+      return emit([r.data ?? r], r, args, est(r, "aboutRequest"), srcOf(r), (x) => JSON.stringify(x));
     }
     case "batch-users": {
       const ids = arg(0, "user ids").split(",");
-      const r: any = await needDirect().batchUserInfo(ids);
+      const r: any = await reader.batchUserInfo(ids);
       const users = r.users ?? [];
-      return emit(users, r, args, users.length * COST.profile, "twitterapi.io:user/batch_info_by_ids", userRow);
+      return emit(users, r, args, est(r, "profile", users.length), srcOf(r), userRow);
     }
     case "usersearch": {
-      const r: any = await reader.searchUsers(p.join(" "));
+      const q = p.join(" ");
+      if (!q) throw new Error("missing query");
+      const r: any = await reader.searchUsers(q);
       const users = r.users ?? [];
-      return emit(users, r, args, users.length * COST.profile, "twitterapi.io:user/search", userRow);
+      return emit(users, r, args, est(r, "profile", users.length), srcOf(r), userRow);
     }
     case "followers":
     case "followings": {
       const h = arg(0, "handle");
       const r: any = args.cmd === "followers" ? await reader.getUserFollowers(h, n) : await reader.getUserFollowing(h, n);
-      const users = r.followers ?? r.followings ?? r.users ?? r.data ?? [];
-      return emit(users, r, args, users.length * COST.followerItem, `${args.cmd}${r.fallback ? " ⚠️FALLBACK" : ""}`, userRow);
+      const users = r.users ?? r.followers ?? r.followings ?? r.data ?? [];
+      return emit(users, r, args, est(r, "followerItem", users.length), srcOf(r), userRow);
     }
     case "follower-ids": {
-      const r: any = await needDirect().getFollowerIds(arg(0, "handle"), { count: n });
+      const r: any = await reader.getFollowerIds(arg(0, "handle"), { count: n });
       const ids = r.ids ?? [];
-      return emit(ids, r, args, ids.length * 0.45 * CR, "twitterapi.io:user/followers_ids", (x) => String(x));
+      return emit(ids, r, args, est(r, "followerItem", ids.length), srcOf(r), (x) => String(x));
     }
     case "verified-followers": {
-      const r: any = await needDirect().getVerifiedFollowers(arg(0, "handle or userId"));
-      const users = r.followers ?? [];
-      return emit(users, r, args, (users.length / 1000) * 0.3, "twitterapi.io:user/verifiedFollowers", userRow);
+      const r: any = await reader.getVerifiedFollowers(arg(0, "handle or userId"));
+      const users = r.users ?? r.followers ?? [];
+      return emit(users, r, args, est(r, "followerItem", users.length), srcOf(r), userRow);
     }
     case "follows": {
-      const r: any = await needDirect().checkFollowRelationship(arg(0, "source"), arg(1, "target"));
-      return emit([r.data ?? r], r, args, COST.relationship, "twitterapi.io:check_follow_relationship", (x) => JSON.stringify(x));
+      const r: any = await reader.checkFollowRelationship(arg(0, "source"), arg(1, "target"));
+      return emit([r.data ?? r], r, args, est(r, "relationshipRequest"), srcOf(r), (x) => JSON.stringify(x));
     }
     case "article": {
       const r: any = await reader.getArticle(arg(0, "tweetId"));
-      return emit([r], r, args, COST.article, "twitterapi.io:article", (x) => JSON.stringify(x).slice(0, 400));
+      if (args.flags.md && !args.flags.out) return console.log(r.markdown ?? "");
+      const head = (x: any) =>
+        `${x.is_article ? "article" : "post (no article)"}  ${x.title ?? ""}  ${String(x.markdown ?? "").length} chars\n` +
+        String(x.markdown ?? "").slice(0, 400);
+      return emit([r], r, args, est(r, "articleRequest"), srcOf(r), head);
     }
     case "bookmarks": {
-      if (!cfg.cookie) throw new Error("bookmarks needs cookie.ct0 + cookie.auth_token in config.json");
+      if (!set.cookieClient) throw new Error(`bookmarks needs the cookie channel: ${set.missing.get("cookie")}`);
       const cursor = typeof args.flags.cursor === "string" ? args.flags.cursor : undefined;
       if (!Number.isInteger(n) || n < 1 || n > 100) throw new Error("bookmarks: -n expects 1..100");
-      const page = await new CookieClient(cfg.cookie).fetchBookmarks({ count: n, cursor });
+      const page = await set.cookieClient.fetchBookmarks({ count: n, cursor });
       // Account state, not a keyed record: never served from the store, but
       // every tweet and author it carries is filed like any other read.
       const r = store ? recordFeed(store, "getBookmarks", { count: n, cursor }, page) : page;
       emit(page.tweets, r, args, 0, page.source, tweetRow);
-      if (!args.flags.quiet && !args.flags.q) console.error(`next_cursor=${page.next_cursor ?? "-"}`);
+      if (!args.flags.quiet && !args.flags.q) {
+        console.error(`next_cursor=${page.next_cursor ?? "-"}   cookie today=${set.cookieBudget!.used()}/${set.cookieBudget!.limit}`);
+      }
       return;
     }
     case "trends": {
       const r: any = await reader.getTrends(p[0] ?? "1");
       const t = r.trends ?? r.data ?? [];
-      return emit(t, r, args, 0, "trends", (x) => (typeof x === "string" ? x : (x.name ?? x.trend_name ?? JSON.stringify(x))));
+      if (r.degraded && !args.flags.quiet && !args.flags.q) console.error(`note: ${r.note}`);
+      return emit(t, r, args, est(r, "trendsRequest"), srcOf(r), (x) =>
+        typeof x === "string" ? x : (x.trend_name ?? x.name ?? JSON.stringify(x))
+      );
     }
     case "counts": {
       const q = p.join(" ");
@@ -482,14 +528,13 @@ async function main() {
 
     case "usage": {
       const lines: string[] = [];
-      if (direct) {
-        const a = await direct.getAccountInfo();
-        const rc = a.recharge_credits ?? 0;
-        const bc = a.total_bonus_credits ?? 0;
-        lines.push(
-          `twitterapi.io  recharge=${rc.toLocaleString()}cr (${money(rc * CR)})  bonus=${bc.toLocaleString()}cr (${money(bc * CR)}, 30d expiry)` +
-            `  ≈${Math.floor((rc + bc) / 15).toLocaleString()} posts or ${Math.floor((rc + bc) / 18).toLocaleString()} profiles`
-        );
+      const sd = set.channels.get("socialdata");
+      if (sd) {
+        // GET /user/balance — an account endpoint, no X data, not billed.
+        const b = await sd.probe();
+        lines.push(`socialdata     ${STATE_LABEL[b.state]}  ${b.detail}`);
+      } else {
+        lines.push(`socialdata     ${set.missing.get("socialdata")}`);
       }
       if (counts) {
         const u = await counts.getUsage();
@@ -497,6 +542,9 @@ async function main() {
           `x-api-v2       post_reads=${u.used.toLocaleString()}/${u.cap.toLocaleString()} (${u.pct_used}%)  spend≈${money(u.estimated_spend_usd)}  cap resets day ${u.cap_reset_day}` +
             `\n               (counts/trends requests are NOT counted here; user reads are billed but do not fill the cap)`
         );
+      }
+      if (set.cookieBudget) {
+        lines.push(`cookie         today ${set.cookieBudget.used()}/${set.cookieBudget.limit} requests (UTC ${utcDay()})`);
       }
       return console.log(lines.join("\n"));
     }
@@ -524,6 +572,72 @@ async function main() {
       console.log(HELP);
       process.exit(2);
   }
+}
+
+/**
+ * `status` — one row per channel.
+ *
+ * Each built channel gets exactly one probe (`probe()` sends at most one
+ * request); a channel with no key sends nothing. twitterapi.io is probed only
+ * if a key exists, through its free `/oapi/my/info`, so a revived provider
+ * would show up here before anyone re-enables it.
+ */
+async function statusCommand(cfg: ReturnType<typeof loadConfig>, set: ChannelSet, args: Args): Promise<void> {
+  const offline = Boolean(args.flags.offline);
+  const rows: Array<{ name: ChannelName; result: ProbeResult; note?: string }> = [];
+
+  const only = typeof args.flags.only === "string" ? args.flags.only.split(",").map((s) => s.trim()) : null;
+  for (const name of CHANNEL_NAMES) {
+    if (only && !only.includes(name)) continue;
+    const ch = set.channels.get(name);
+    let result: ProbeResult;
+    if (ch) {
+      result = offline ? { state: "ok", detail: "(offline: not probed)" } : await ch.probe();
+    } else if (name === "twitterapi.io" && cfg.reader?.api_key) {
+      result = offline
+        ? { state: "disabled", detail: "(offline: not probed)" }
+        : await new TwitterApiIoReader(cfg.reader).probe();
+      rows.push({ name, result, note: "未启用：不在任何通道顺序里" });
+      continue;
+    } else {
+      const why = set.missing.get(name) ?? "";
+      const state = name === "cookie" && /未登录/.test(why) ? "auth" : "unconfigured";
+      result = { state, detail: why };
+    }
+    rows.push({ name, result });
+  }
+
+  const cookieLine = set.cookieBudget
+    ? `cookie 今日已用 ${set.cookieBudget.used()}/${set.cookieBudget.limit}（UTC ${utcDay()}${!offline && rows.some((r) => r.name === "cookie") ? "，含本次探测" : ""}）`
+    : "cookie 通道未构建";
+
+  if (args.flags.json) {
+    console.log(JSON.stringify({ channels: rows, cookie: set.cookieBudget ? { used: set.cookieBudget.used(), limit: set.cookieBudget.limit, day: utcDay() } : null, order: set.order }, null, 2));
+    return;
+  }
+
+  console.log(`${pad("channel", 15)}${pad("state", 18)}detail`);
+  for (const r of rows) {
+    const label = (offline && set.channels.has(r.name) ? "已配置（未探测）" : STATE_LABEL[r.result.state]) + (r.note ? "*" : "");
+    console.log(`${pad(r.name, 15)}${pad(label, 18)}${r.result.detail}${r.note ? `   (* ${r.note})` : ""}`);
+  }
+  console.log(cookieLine);
+
+  // Group operations that share an order so the table stays short.
+  const groups = new Map<string, string[]>();
+  for (const op of READ_OPS) {
+    const key = set.order[op].join(" → ") || "(none)";
+    groups.set(key, [...(groups.get(key) ?? []), op]);
+  }
+  console.log("\norder:");
+  for (const [chain, ops] of groups) {
+    const live = chain
+      .split(" → ")
+      .map((c) => (set.channels.has(c as ChannelName) ? c : `(${c})`))
+      .join(" → ");
+    console.log(`  ${live}\n      ${ops.join(", ")}`);
+  }
+  console.log("  (括号 = 该通道当前不可用，会被跳过)");
 }
 
 /**

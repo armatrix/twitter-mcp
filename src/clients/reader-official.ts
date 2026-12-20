@@ -10,6 +10,7 @@ import {
 } from "../lib/v2-to-normalized.js";
 import type { NormalizedAuthor } from "../lib/normalize-tweet.js";
 import type { TimeWindow } from "../cache/read-port.js";
+import { ChannelError, classifyDefault, httpFailure, probeFailure, type FailureKind, type ProbeResult, type ReadChannel } from "./channel.js";
 
 const BASE_URL = "https://api.x.com/2";
 
@@ -31,10 +32,11 @@ const PAGE_MIN_TIMELINE = 5;
 type Params = Record<string, string | number | undefined>;
 
 /**
- * Official X API v2 adapter (OAuth 1.0a user context). Since 26-09-10 this is
- * the **fallback** channel: it is ~33x more expensive per record than
- * twitterapi.io ($0.005/post vs $0.00015), so `ReaderClient` only routes here
- * when the primary provider is out of credits or down. It stays wired up on
+ * Official X API v2 adapter (OAuth 1.0a user context). This is the
+ * **fallback** channel: it is ~25x more expensive per record than SocialData
+ * ($0.005/post vs $0.0002), so `ReaderClient` only routes here when the
+ * channels ahead of it are unconfigured, out of credits or down. Trends are
+ * the exception — no third-party channel has them, so they start here. It stays wired up on
  * purpose — the whole reason the read path died on 26-07-20 was that a single
  * provider going dark left no second channel.
  *
@@ -52,12 +54,18 @@ type Params = Record<string, string | number | undefined>;
  * (both require OAuth 2.0 App-Only). Not available in v2 at all: user search,
  * long-form article bodies.
  */
-export class OfficialReader {
+export class OfficialReader implements ReadChannel {
+  readonly name = "x-api-v2" as const;
   private oauth: OAuth;
   private token: { key: string; secret: string };
   private userIdCache = new Map<string, string>();
+  /** OAuth 2.0 App-Only bearer (config.official) — only location trends need it. */
+  private bearer: string | null;
+  private doFetch: typeof fetch;
 
-  constructor(config: WriterConfig) {
+  constructor(config: WriterConfig, opts: { bearer?: string | null; fetch?: typeof fetch } = {}) {
+    this.bearer = opts.bearer || null;
+    this.doFetch = opts.fetch ?? fetch;
     this.oauth = new OAuth({
       consumer: { key: config.api_key, secret: config.api_secret_key },
       signature_method: "HMAC-SHA1",
@@ -84,16 +92,36 @@ export class OfficialReader {
     ).Authorization;
 
     const qs = new URLSearchParams(clean).toString();
-    const res = await fetch(qs ? `${url}?${qs}` : url, {
+    const res = await this.doFetch(qs ? `${url}?${qs}` : url, {
       headers: { Authorization: authHeader },
     });
 
     if (!res.ok) {
-      const body = await res.text();
-      throw new Error(`X API v2 GET ${path} failed: ${res.status} ${body}`);
+      throw officialError(path, res.status, await res.text());
     }
 
     return res.json() as Promise<T>;
+  }
+
+  classify(err: unknown): FailureKind | null {
+    return classifyDefault(err);
+  }
+
+  /**
+   * `GET /2/tweets?ids=20` — one post read (≈$0.005) with the same OAuth 1.0a
+   * credentials every read uses.
+   *
+   * Not `/2/users/me`: on 26-12-20 it answered 200 while every post read
+   * answered 402 credits-depleted, so it proved the keys but not that a read
+   * would go through. A probe has to hit what a read hits.
+   */
+  async probe(): Promise<ProbeResult> {
+    try {
+      const env = await this.get<V2Envelope>("/tweets", { ids: "20" });
+      return { state: "ok", detail: `post read ok${env.data ? "" : " (empty)"}  (probe ≈$0.005)` };
+    } catch (err) {
+      return probeFailure(this, err);
+    }
   }
 
   /** v2 addresses users by numeric id; tools still pass screen names. */
@@ -216,18 +244,9 @@ export class OfficialReader {
     return normalizeV2Feed(env, "x-api-v2:/tweets");
   }
 
-  async getArticle(_tweetId: string): Promise<never> {
-    throw new Error(
-      "X API v2 exposes no long-form article endpoint. This tool was served by " +
-        "twitterapi.io (retired 26-07-20) and has no official replacement. " +
-        "Use get_tweet for the post itself, or the official hosted MCP (api.x.com/mcp) " +
-        "which has article draft/publish tools."
-    );
-  }
-
-  async getArticleMarkdown(_tweetId: string): Promise<never> {
-    return this.getArticle(_tweetId);
-  }
+  // No getArticle / getArticleMarkdown: v2 cannot read long-form article
+  // bodies. The method being absent is what tells the router to skip this
+  // channel for articles instead of paying for a request that cannot succeed.
 
   async getUserInfo(userName: string): Promise<{ author: NormalizedAuthor; source: string }> {
     const key = userName.replace(/^@/, "");
@@ -391,19 +410,20 @@ export class OfficialReader {
   }
 
   /**
-   * Location trends (`/2/trends/by/woeid/:id`) reject OAuth 1.0a user context
-   * (verified 26-09-10: HTTP 403 "Supported authentication types are
-   * [OAuth 2.0 Application-Only]"). The personalized-trends endpoint does work,
-   * so it is returned instead — labelled, never passed off as the requested
-   * location.
+   * Location trends ($0.010/request) need the OAuth 2.0 App-Only bearer —
+   * OAuth 1.0a user context answers 403 "Supported authentication types are
+   * [OAuth 2.0 Application-Only]" (verified 26-09-10). Without a bearer the
+   * personalized-trends endpoint is all this channel can offer, and it is
+   * labelled as such, never passed off as the requested location.
    */
-  async getTrends(woeid: string): Promise<{
-    trends: unknown;
-    source: string;
-    requested_woeid: string;
-    degraded: true;
-    note: string;
-  }> {
+  async getTrends(woeid: string): Promise<unknown> {
+    if (this.bearer) {
+      const path = `/trends/by/woeid/${encodeURIComponent(woeid)}`;
+      const res = await this.doFetch(`${BASE_URL}${path}`, { headers: { Authorization: `Bearer ${this.bearer}` } });
+      if (!res.ok) throw officialError(path, res.status, await res.text());
+      const env = (await res.json()) as { data?: unknown[] };
+      return { trends: env.data ?? [], requested_woeid: woeid, source: `x-api-v2:${path}` };
+    }
     const env = await this.get<{ data?: unknown }>("/users/personalized_trends");
     return {
       trends: env.data ?? [],
@@ -411,17 +431,66 @@ export class OfficialReader {
       requested_woeid: woeid,
       degraded: true,
       note:
-        "Location-based trends require OAuth 2.0 App-Only auth, which this client " +
-        "does not hold; these are the authenticated account's personalized trends, " +
+        "Location-based trends need OAuth 2.0 App-Only auth (config official.bearer), which is " +
+        "not configured; these are the authenticated account's personalized trends, " +
         "NOT trends for the requested location.",
     };
   }
 
-  async searchUsers(_query: string, _cursor?: string): Promise<never> {
-    throw new Error(
-      "X API v2 has no user-search endpoint. This tool was served by twitterapi.io " +
-        "(retired 26-07-20). Use get_user for a known handle, or search_tweets and " +
-        "read the authors off the results."
+  /** `GET /2/users?ids=` — up to 100 per request, billed per user. */
+  async batchUserInfo(userIds: string[]) {
+    const users: NormalizedAuthor[] = [];
+    for (let i = 0; i < userIds.length; i += 100) {
+      const env = await this.get<{ data?: V2User[] }>("/users", {
+        ids: userIds.slice(i, i + 100).join(","),
+        "user.fields": USER_FIELDS,
+      });
+      users.push(...(env.data ?? []).map(normalizeV2User));
+    }
+    return { users, source: "x-api-v2:/users" };
+  }
+
+  async getTweetTimelineByUserId(userId: string, opts?: { cursor?: string; includeReplies?: boolean }) {
+    return this.paginate(
+      `/users/${userId}/tweets`,
+      {
+        "tweet.fields": TWEET_FIELDS,
+        "user.fields": USER_FIELDS,
+        expansions: "author_id",
+        pagination_token: opts?.cursor,
+        exclude: opts?.includeReplies ? undefined : "replies",
+      },
+      20,
+      `x-api-v2:/users/${userId}/tweets`,
+      PAGE_MIN_TIMELINE
     );
   }
+
+  /** `GET /2/tweets/:id/retweeted_by` — one page of up to 100 users. */
+  async getRetweeters(tweetId: string, cursor?: string) {
+    const env = await this.get<{ data?: V2User[]; meta?: { next_token?: string } }>(`/tweets/${tweetId}/retweeted_by`, {
+      "user.fields": USER_FIELDS,
+      max_results: 100,
+      pagination_token: cursor,
+    });
+    return {
+      users: (env.data ?? []).map(normalizeV2User),
+      next_cursor: env.meta?.next_token ?? null,
+      source: `x-api-v2:/tweets/${tweetId}/retweeted_by`,
+    };
+  }
+
+  // No searchUsers: v2 has no user-search endpoint (see getArticle note above).
+}
+
+/**
+ * 403 is ambiguous on v2: "you may not see this protected post" is a request
+ * error, while an app that lost its project enrolment or auth type is a channel
+ * failure. Only the latter shapes switch channels.
+ */
+export function officialError(path: string, status: number, body: string): Error {
+  if (status === 403 && /client-not-enrolled|Unsupported Authentication|oauth1-permissions/i.test(body)) {
+    return new ChannelError("x-api-v2", "auth", `x-api-v2 GET ${path} failed: ${status} ${body.slice(0, 300)}`, status);
+  }
+  return httpFailure("x-api-v2", `GET ${path}`, status, body);
 }

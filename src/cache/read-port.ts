@@ -33,9 +33,22 @@ export interface ReadPort {
   searchUsers(query: string, cursor?: string): Promise<unknown>;
   getArticle(tweetId: string): Promise<unknown>;
   getArticleMarkdown(tweetId: string): Promise<string>;
+
+  // Added 26-12-20 with the channel router: these used to be twitterapi.io-only
+  // methods the CLI called on the concrete adapter, which is why they died with
+  // it. Routing them through the port gives them fallbacks and cache filing.
+  getRetweeters(tweetId: string, cursor?: string): Promise<unknown>;
+  getVerifiedFollowers(userIdOrName: string, cursor?: string): Promise<unknown>;
+  batchUserInfo(userIds: string[]): Promise<unknown>;
+  getUserAbout(userName: string): Promise<unknown>;
+  checkFollowRelationship(sourceUserName: string, targetUserName: string): Promise<unknown>;
+  getTweetTimelineByUserId(userId: string, opts?: { cursor?: string; includeReplies?: boolean }): Promise<unknown>;
+  getFollowerIds(userName: string, opts?: { count?: number; cursor?: string }): Promise<unknown>;
 }
 
-/** What the cache reports back on every response it touches. */
+/** Every routable read operation — the keys a channel order is configured by. */
+export type ReadOp = keyof ReadPort;
+
 /**
  * Server-side time window. Unix **seconds** on twitterapi.io (`sinceTime` /
  * `untilTime`); the official adapter converts to RFC3339 where the endpoint
@@ -47,6 +60,7 @@ export interface TimeWindow {
   untilTime?: number;
 }
 
+/** What the cache reports back on every response it touches. */
 export interface CacheInfo {
   /** Records served from SQLite — money not spent. */
   hits: number;

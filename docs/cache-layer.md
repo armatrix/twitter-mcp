@@ -71,7 +71,7 @@ SQLite 的 INTEGER 是 64 位，但 `bun:sqlite` 把它交回成 JS number。sno
 
 ### 2.6 省下的钱按「现在重取要花多少」计价
 
-不按「当初是哪条通道填的」计价。否则一次 fallback 读会把 savings 数字抬高 33 倍。
+`refetchChannel` = `ReaderClient.firstAvailable("getTweets")`，即此刻重取会落到的第一个可用通道（26-12-20 起按通道顺序算；SocialData 没 key 时就是官方通道，那才是真实的避免成本）。价格表见 `cost.ts` 的 `PRICES`。
 `refetchChannel` 由 `cfg.reader?.api_key` 是否存在决定（没有 key 时重取只能走官方通道，那才是真实的避免成本）。
 
 同理 `channelOf()` 在 provenance 认不出来时**按贵的那条算**：低估花费是让成本悄悄爬升的那种错，宁可高估。

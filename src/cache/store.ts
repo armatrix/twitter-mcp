@@ -24,7 +24,11 @@ import { dirname, resolve } from "node:path";
 import { homedir } from "node:os";
 import type { Channel } from "./cost.js";
 
-const SCHEMA_VERSION = 1;
+/**
+ * 2 (26-12-20): `cookie_budget`. Every statement in SCHEMA_SQL is
+ * `IF NOT EXISTS`, so a v1 file upgrades by re-running it.
+ */
+const SCHEMA_VERSION = 2;
 
 /**
  * `TWITTER_MCP_CACHE` wins; otherwise the store sits next to the credentials
@@ -343,6 +347,16 @@ export class CacheStore {
     return { id: row.id, value: this.parseRow(row.json, "user @" + key), fetched_at: row.fetched_at };
   }
 
+  /**
+   * Numeric id for a handle, at any age. Ids never change for an account, so
+   * freshness does not apply — this is what saves SocialData's id-addressed
+   * endpoints (followers, timeline) a paid profile lookup per call.
+   */
+  userIdFor(handle: string): string | null {
+    const key = handle.replace(/^@/, "").toLowerCase();
+    return this.db.query<{ id: string }, [string]>("SELECT id FROM users WHERE username = ?").get(key)?.id ?? null;
+  }
+
   upsertUsers(users: unknown[], source: string): UpsertResult {
     const stmt = this.db.prepare(UPSERT_USER_SQL);
     const ts = now();
@@ -461,6 +475,34 @@ export class CacheStore {
     return { tweets: t.changes, users: u.changes };
   }
 
+  // --- cookie channel daily budget ----------------------------------------
+
+  /**
+   * Requests the cookie channel has sent on `day` (UTC, YYYY-MM-DD).
+   *
+   * Lives here rather than in memory because each `xdata` run is its own
+   * process: an in-memory counter would reset on every command and the cap
+   * would cap nothing. The MCP server and the CLI share this file, so the
+   * count is per account per day across both.
+   */
+  cookieBudgetUsed(day: string): number {
+    return this.db.query<{ used: number }, [string]>("SELECT used FROM cookie_budget WHERE day = ?").get(day)?.used ?? 0;
+  }
+
+  /**
+   * Take one request from the budget, atomically. Returns false — and changes
+   * nothing — when `limit` is already reached, so two processes racing for the
+   * last slot cannot both get it.
+   */
+  consumeCookieBudget(day: string, limit: number): { ok: boolean; used: number } {
+    if (limit <= 0) return { ok: false, used: this.cookieBudgetUsed(day) };
+    const r = this.db.run(
+      "INSERT INTO cookie_budget (day, used) VALUES (?, 1) ON CONFLICT(day) DO UPDATE SET used = used + 1 WHERE used < ?",
+      [day, limit]
+    );
+    return { ok: r.changes === 1, used: this.cookieBudgetUsed(day) };
+  }
+
   // --- incremental sync state ---------------------------------------------
 
   getSyncState(key: string): SyncState | null {
@@ -555,6 +597,11 @@ const SCHEMA_SQL = `
   );
   CREATE INDEX IF NOT EXISTS fetch_log_at   ON fetch_log(at);
   CREATE INDEX IF NOT EXISTS fetch_log_kind ON fetch_log(kind);
+
+  CREATE TABLE IF NOT EXISTS cookie_budget (
+    day  TEXT PRIMARY KEY,
+    used INTEGER NOT NULL
+  );
 
   CREATE TABLE IF NOT EXISTS sync_state (
     key        TEXT PRIMARY KEY,

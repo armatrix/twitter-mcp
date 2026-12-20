@@ -1,7 +1,6 @@
 {
-  "reader": {
-    "provider": "twitterapi.io",
-    "api_key": "your-twitterapi-io-key"
+  "socialdata": {
+    "api_key": "your-socialdata-key (optional here: env SOCIALDATA_API_KEY or `cred get socialdata SOCIALDATA_API_KEY` also work)"
   },
   "writer": {
     "provider": "twitter-official",
@@ -10,9 +9,18 @@
     "access_token": "your-access-token",
     "access_token_secret": "your-access-token-secret"
   },
+  "official": {
+    "bearer": "app-only bearer derived from the consumer key/secret (counts, location trends, usage)"
+  },
   "cookie": {
     "ct0": "your-ct0-cookie-from-browser",
     "auth_token": "your-auth-token-cookie-from-browser"
+  },
+  "channels": {
+    "order": {
+      "default": ["socialdata", "x-api-v2"]
+    },
+    "cookie_daily_limit": 100
   },
   "defaults": {
     "timeline_count": 20,

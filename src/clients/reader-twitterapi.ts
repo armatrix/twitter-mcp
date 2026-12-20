@@ -3,11 +3,15 @@ import { articleToMarkdown, type ArticleApiResponse } from "../lib/article-to-md
 import type { NormalizedFeed } from "../lib/v2-to-normalized.js";
 import type { NormalizedAuthor, NormalizedTweet } from "../lib/normalize-tweet.js";
 import type { TimeWindow } from "../cache/read-port.js";
+import { ChannelError, httpFailure, probeFailure, type FailureKind, type ProbeResult, type ReadChannel } from "./channel.js";
 
 const BASE_URL = "https://api.twitterapi.io";
 
 /**
- * twitterapi.io adapter — the primary read channel since 26-09-10.
+ * twitterapi.io adapter — primary read channel 26-09-10 … 26-12-19, when the
+ * provider was permanently discontinued (every route answers HTTP 410). Kept
+ * so it can be re-enabled by naming it in a channel order if it ever returns;
+ * it is in no default order. The history below explains its quirks.
  *
  * Why it is primary: 15 credits/tweet and 18 credits/profile at 100,000
  * credits per USD works out to $0.00015/post, ~33x cheaper than the official
@@ -21,11 +25,34 @@ const BASE_URL = "https://api.twitterapi.io";
  * mostly pass-through; the envelope is normalized so callers cannot tell which
  * adapter served them (except via `source`).
  */
-export class TwitterApiIoReader {
+export class TwitterApiIoReader implements ReadChannel {
+  readonly name = "twitterapi.io" as const;
   private apiKey: string;
 
   constructor(config: ReaderConfig) {
     this.apiKey = config.api_key;
+  }
+
+  classify(err: unknown): FailureKind | null {
+    if (err instanceof ChannelError) return err.kind;
+    const m = (err as Error)?.message ?? "";
+    // HTTP 200 + `status:"error"` that is not "not found": provider-side.
+    if (m.includes("[provider-error]")) return "down";
+    // fetch() itself failed (DNS, TLS, reset) — the provider is unreachable.
+    if (err instanceof TypeError) return "down";
+    return null;
+  }
+
+  /** `/oapi/my/info` is free (no credits) and answers 410 like every route once the service is gone. */
+  async probe(): Promise<ProbeResult> {
+    try {
+      const a = await this.getAccountInfo();
+      const credits = (a.recharge_credits ?? 0) + (a.total_bonus_credits ?? 0);
+      if (credits <= 0) return { state: "quota", detail: "0 credits left" };
+      return { state: "ok", detail: `${credits.toLocaleString()} credits` };
+    } catch (err) {
+      return probeFailure(this, err);
+    }
   }
 
   private async get<T>(path: string, params: Record<string, string | number | undefined>): Promise<T> {
@@ -44,7 +71,7 @@ export class TwitterApiIoReader {
       const body = await res.text();
       // 402 = out of credits. Surfaced verbatim so the router can fall back to
       // the official channel instead of returning an empty result set.
-      throw new Error(`twitterapi.io ${path} failed: ${res.status} ${body}`);
+      throw httpError(path, res.status, body);
     }
 
     const json = (await res.json()) as T & { status?: string; msg?: string };
@@ -360,7 +387,7 @@ export class TwitterApiIoReader {
       body: JSON.stringify(body),
     });
     if (!res.ok) {
-      throw new Error(`twitterapi.io POST ${path} failed: ${res.status} ${await res.text()}`);
+      throw httpError(`POST ${path}`, res.status, await res.text());
     }
     const json = (await res.json()) as T & { status?: string; msg?: string };
     if (typeof json?.status === "string" && json.status !== "success") {
@@ -392,7 +419,7 @@ export class TwitterApiIoReader {
   async getAccountInfo(): Promise<{ recharge_credits?: number; total_bonus_credits?: number }> {
     const url = new URL("https://api.twitterapi.io/oapi/my/info");
     const res = await fetch(url.toString(), { headers: { "X-API-Key": this.apiKey } });
-    if (!res.ok) throw new Error(`twitterapi.io /oapi/my/info failed: ${res.status} ${await res.text()}`);
+    if (!res.ok) throw httpError("/oapi/my/info", res.status, await res.text());
     return res.json() as Promise<{ recharge_credits?: number; total_bonus_credits?: number }>;
   }
 
@@ -425,4 +452,19 @@ export class TwitterApiIoReader {
     }));
     return this.tag({ ...raw, users }, "user/search");
   }
+}
+
+/**
+ * twitterapi.io was permanently discontinued on 26-12-19. Every route, including
+ * the free `/oapi/my/info`, now answers (verified 26-12-20):
+ *
+ *   HTTP 410 {"status":"error","code":"service_discontinued","message":"Our API
+ *   service has been permanently discontinued effective December 19, 2026. …"}
+ *
+ * `httpFailure` matches the body code as well as the status, so a later move
+ * to 403/404 with the same body still reads as "gone" — while a plain 404
+ * ("tweet not found") stays a request error that must not switch channels.
+ */
+export function httpError(path: string, status: number, body: string): Error {
+  return httpFailure("twitterapi.io", path, status, body);
 }

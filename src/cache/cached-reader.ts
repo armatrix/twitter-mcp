@@ -26,7 +26,7 @@
 
 import type { CacheInfo, ReadPort, SearchFilters, TimeWindow } from "./read-port.js";
 import { CacheStore } from "./store.js";
-import { CREDITS, channelOf, creditsToUsd, profileCredits, tweetCredits, type Channel } from "./cost.js";
+import { channelOf, creditsToUsd, followerCredits, priceOf, profileCredits, tweetCredits, type Channel, type PriceItem } from "./cost.js";
 
 /**
  * Defaults, chosen from what actually changes in the data:
@@ -174,7 +174,7 @@ export class CachedReader implements ReadPort {
       freshWithinTweets: opts.freshWithinTweets ?? DEFAULT_FRESH_TWEETS,
       freshWithinUsers: opts.freshWithinUsers ?? DEFAULT_FRESH_USERS,
       refresh: opts.refresh ?? false,
-      refetchChannel: opts.refetchChannel ?? "twitterapi.io",
+      refetchChannel: opts.refetchChannel ?? "socialdata",
     };
   }
 
@@ -409,28 +409,83 @@ export class CachedReader implements ReadPort {
     return this.absorbUserList("searchUsers", { query, cursor }, result);
   }
 
-  // --- pass-through: nothing here is keyed or record-billed ----------------
+  // Ops routed through the port since 26-12-20 (they were twitterapi.io-only).
 
-  getTrends(woeid: string): Promise<unknown> {
-    return this.inner.getTrends(woeid);
+  async getTweetTimelineByUserId(userId: string, opts?: { cursor?: string; includeReplies?: boolean }): Promise<unknown> {
+    const result = await this.inner.getTweetTimelineByUserId(userId, opts);
+    return this.absorbFeed("getTweetTimelineByUserId", { userId, opts }, result);
   }
 
-  getArticle(tweetId: string): Promise<unknown> {
-    return this.inner.getArticle(tweetId);
+  async getRetweeters(tweetId: string, cursor?: string): Promise<unknown> {
+    const result = await this.inner.getRetweeters(tweetId, cursor);
+    return this.absorbUserList("getRetweeters", { tweetId, cursor }, result);
   }
 
-  getArticleMarkdown(tweetId: string): Promise<string> {
+  async getVerifiedFollowers(userIdOrName: string, cursor?: string): Promise<unknown> {
+    const result = await this.inner.getVerifiedFollowers(userIdOrName, cursor);
+    return this.absorbUserList("getVerifiedFollowers", { userIdOrName, cursor }, result);
+  }
+
+  async batchUserInfo(userIds: string[]): Promise<unknown> {
+    const result = await this.inner.batchUserInfo(userIds);
+    return this.absorbUserList("batchUserInfo", { userIds }, result);
+  }
+
+  /** Ids are the answer; any profiles that came with them (SocialData) are filed. */
+  async getFollowerIds(userName: string, opts?: { count?: number; cursor?: string }): Promise<unknown> {
+    const result = await this.inner.getFollowerIds(userName, opts);
+    return this.absorbUserList("getFollowerIds", { userName, opts }, result);
+  }
+
+  // --- pass-through: nothing here is keyed, but every call is still logged ---
+  // with its channel and price, so `cache stats` sees all spend, not just feeds.
+
+  async getTrends(woeid: string): Promise<unknown> {
+    return this.passThrough("getTrends", { woeid }, await this.inner.getTrends(woeid), "trendsRequest");
+  }
+
+  async getUserAbout(userName: string): Promise<unknown> {
+    return this.passThrough("getUserAbout", { userName }, await this.inner.getUserAbout(userName), "aboutRequest");
+  }
+
+  async checkFollowRelationship(sourceUserName: string, targetUserName: string): Promise<unknown> {
+    const result = await this.inner.checkFollowRelationship(sourceUserName, targetUserName);
+    return this.passThrough("checkFollowRelationship", { sourceUserName, targetUserName }, result, "relationshipRequest");
+  }
+
+  /** The post that carries the article rides along and is filed like any other tweet. */
+  async getArticle(tweetId: string): Promise<unknown> {
+    const result = await this.inner.getArticle(tweetId);
+    const tweet = asObj(result)?.tweet;
+    if (tweet && idOf(tweet)) this.absorb([tweet], sourceOf(result));
+    return this.passThrough("getArticle", { tweetId }, result, "articleRequest");
+  }
+
+  /** Same request as getArticle (both channels return the Markdown in it), so it is logged once. */
+  async getArticleMarkdown(tweetId: string): Promise<string> {
+    const r = asObj(await this.getArticle(tweetId));
+    if (typeof r?.markdown === "string") return r.markdown;
     return this.inner.getArticleMarkdown(tweetId);
   }
 
   // --- internals -----------------------------------------------------------
 
   private tweetUnit(): number {
-    return this.opts.refetchChannel === "x-api-v2" ? CREDITS.officialTweet : CREDITS.tweet;
+    return priceOf(this.opts.refetchChannel, "tweet");
   }
 
   private profileUnit(): number {
-    return this.opts.refetchChannel === "x-api-v2" ? CREDITS.officialProfile : CREDITS.profile;
+    return priceOf(this.opts.refetchChannel, "profile");
+  }
+
+  private passThrough(op: string, params: unknown, result: unknown, item: PriceItem): unknown {
+    const channel = channelOf(result);
+    const credits = priceOf(channel, item, 1);
+    this.store.logFetch({ op, params, records: 1, credits, channel, kind: "api" });
+    const r = asObj(result);
+    if (!r) return result;
+    const cache: CacheInfo = { hits: 0, misses: 1, saved_usd: 0, spent_usd: creditsToUsd(credits), fresh_within: 0 };
+    return { ...r, cache };
   }
 
   private absorb(tweets: unknown[], source: string): { stored: number; stored_new: number; skipped: number } {
@@ -481,12 +536,13 @@ export class CachedReader implements ReadPort {
       .find((v) => Array.isArray(v)) as unknown[] | undefined;
     const users = (list ?? []).filter(isCompleteUser);
     const channel = channelOf(result);
-    // Follower/following items are 1-3 credits, not profile rate; user search
-    // returns full profiles and is billed as such.
+    // Profile lookups (search, batch) are billed at the profile rate, list
+    // entries (followers, following, retweeters) at the list-item rate — the
+    // two differ on some channels.
     const credits =
-      op === "searchUsers"
+      op === "searchUsers" || op === "batchUserInfo"
         ? profileCredits(channel, list?.length ?? 0)
-        : (list?.length ?? 0) * CREDITS.followerItem;
+        : followerCredits(channel, list?.length ?? 0);
     const written = this.store.upsertUsers(users, sourceOf(result) || op);
 
     this.store.logFetch({ op, params, records: list?.length ?? 0, credits, channel, kind: "api" });
